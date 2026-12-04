@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SAPD · Torre de Controle</title>
+  <link rel="stylesheet" href="css/main.css" />
+  <script type="module" src="js/main.js"></script>
+</head>
+<body data-state="IDLE">
+  <!-- ================= BARRA SUPERIOR ================= -->
+  <header class="topbar glass">
+    <div class="brand">
+      <span class="brand__mark" aria-hidden="true"></span>
+      <div class="brand__text">
+        <strong>SAPD</strong>
+        <span>Torre de Controle</span>
+      </div>
+    </div>
+
+    <div class="sys-state" id="sys-state" role="status" aria-live="polite">
+      <span class="sys-state__dot" aria-hidden="true"></span>
+      <span class="sys-state__label mono" id="sys-state-label">OCIOSO</span>
+      <span class="sys-state__pending mono" id="sys-state-pending"></span>
+    </div>
+
+    <div class="controls" id="controls">
+      <button class="btn btn--primary" data-cmd="sequence.start" id="btn-start">▶ Iniciar Sequência</button>
+      <button class="btn" data-cmd="sequence.pause">❚❚ Pausar</button>
+      <button class="btn" data-cmd="sequence.stop">■ Parar</button>
+      <button class="btn btn--warn" data-cmd="system.reset">↺ Reiniciar</button>
+    </div>
+
+    <div class="telemetry mono" aria-label="Telemetria da interface">
+      <span title="Conexão com o núcleo">CONEXÃO <b id="t-link" data-link="connecting">…</b></span>
+      <span title="Eventos recebidos por segundo">EVT/s <b id="t-eps">0</b></span>
+      <span title="Quadros por segundo">QPS <b id="t-fps">0</b></span>
+      <span title="Último número de sequência">SEQ <b id="t-seq">0</b></span>
+    </div>
+
+    <div class="mock-tools mono" id="mock-tools" hidden>
+      <span class="mock-tools__tag">SIMULADOR</span>
+      <button type="button" data-mock="fault">Injetar falha</button>
+      <button type="button" data-mock="gap">Perder eventos</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- ================= AGENTE PRINCIPAL ================= -->
+    <section class="panel panel--status glass" id="status-panel" aria-labelledby="h-status">
+      <header class="panel__head">
+        <h2 id="h-status">Agente Principal</h2>
+        <span class="mono muted" id="agent-id">—</span>
+      </header>
+
+      <div class="panel__scroll">
+        <div class="hero">
+          <div class="health">
+            <svg class="health__ring" viewBox="0 0 120 120" aria-hidden="true">
+              <circle class="health__track" cx="60" cy="60" r="50" />
+              <circle class="health__arc" id="health-arc" cx="60" cy="60" r="50" />
+            </svg>
+            <div class="health__center">
+              <span class="health__value mono" id="health-value">—</span>
+              <span class="health__label">SAÚDE</span>
+            </div>
+          </div>
+
+          <dl class="hero__meta">
+            <div><dt>Estado</dt><dd class="mono" id="meta-state">—</dd></div>
+            <div><dt>Tempo ativo</dt><dd class="mono" id="meta-uptime">00:00:00</dd></div>
+            <div><dt>Ações</dt><dd class="mono" id="meta-actions">0</dd></div>
+            <div><dt>Motivo</dt><dd class="mono" id="meta-reason">—</dd></div>
+          </dl>
+        </div>
+
+        <div class="metrics">
+          <div class="metric" data-metric="integrity">
+            <div class="metric__head"><span>Integridade</span><span class="mono metric__value">—</span></div>
+            <div class="bar"><i></i></div>
+          </div>
+          <div class="metric" data-metric="energy">
+            <div class="metric__head"><span>Energia</span><span class="mono metric__value">—</span></div>
+            <div class="bar"><i></i></div>
+          </div>
+          <div class="metric" data-metric="throughput">
+            <div class="metric__head"><span>Vazão</span><span class="mono metric__value">—</span></div>
+            <div class="bar"><i></i></div>
+          </div>
+        </div>
+
+        <div class="spark">
+          <div class="metric__head">
+            <span>Taxa de sucesso · últimas 60 ações</span>
+            <span class="mono" id="spark-value">—</span>
+          </div>
+          <svg class="spark__svg" id="sparkline" viewBox="0 0 240 44" preserveAspectRatio="none" aria-hidden="true">
+            <line class="spark__ref" x1="0" x2="240" y1="22" y2="22" />
+            <path class="spark__area" />
+            <path class="spark__line" />
+            <g class="spark__fails"></g>
+          </svg>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= PERSONAGEM ================= -->
+    <section class="panel panel--char glass" id="char-panel" aria-labelledby="h-char">
+      <header class="panel__head">
+        <h2 id="h-char">Personagem</h2>
+        <span class="mono muted" id="ch-updated">—</span>
+      </header>
+
+      <div class="panel__scroll char">
+        <div class="char__id">
+          <strong class="char__name" id="ch-name">—</strong>
+          <span class="char__sub">
+            <span id="ch-class">—</span>
+            · Base <b class="mono" id="ch-blv">—</b>
+            · Classe <b class="mono" id="ch-jlv">—</b>
+          </span>
+          <span class="char__email mono" id="ch-email" title="E-mail da conta">—</span>
+        </div>
+
+        <div class="char__bars">
+          <div class="metric" data-stat="hp">
+            <div class="metric__head"><span>HP</span><span class="mono metric__value">—</span></div>
+            <div class="bar"><i></i></div>
+          </div>
+          <div class="metric" data-stat="sp">
+            <div class="metric__head"><span>SP</span><span class="mono metric__value">—</span></div>
+            <div class="bar bar--sp"><i></i></div>
+          </div>
+          <div class="metric" data-stat="baseExp">
+            <div class="metric__head"><span>XP de base</span><span class="mono metric__value">—</span></div>
+            <div class="bar bar--xp"><i></i></div>
+          </div>
+          <div class="metric" data-stat="jobExp">
+            <div class="metric__head"><span>XP de classe</span><span class="mono metric__value">—</span></div>
+            <div class="bar bar--xp"><i></i></div>
+          </div>
+          <div class="metric" data-stat="weight">
+            <div class="metric__head"><span>Peso</span><span class="mono metric__value">—</span></div>
+            <div class="bar"><i></i></div>
+          </div>
+        </div>
+
+        <dl class="char__grid">
+          <div><dt>Mapa</dt><dd class="mono" id="ch-map">—</dd></div>
+          <div><dt>Posição</dt><dd class="mono" id="ch-pos">—</dd></div>
+          <div><dt>Itens</dt><dd class="mono" id="ch-items">—</dd></div>
+          <div><dt>Zeny</dt><dd class="mono" id="ch-zeny">—</dd></div>
+        </dl>
+      </div>
+    </section>
+
+    <!-- ================= MATRIZ DE ESTRATÉGIA ================= -->
+    <section class="panel panel--strategy glass" aria-labelledby="h-strategy">
+      <form class="strategy" id="strategy-form" novalidate>
+        <header class="panel__head">
+          <h2 id="h-strategy">Matriz de Estratégia</h2>
+          <span class="mono muted" id="strategy-rev">rev. —</span>
+        </header>
+
+        <div class="strategy__body">
+          <fieldset class="group">
+            <legend>Seletor de Alvo</legend>
+            <div class="search">
+              <input type="search" id="target-search" placeholder="Filtrar perfis…" autocomplete="off" aria-label="Filtrar perfis de alvo" />
+              <span class="mono muted" id="target-count" title="Perfis ligados">0/0</span>
+            </div>
+            <div class="target-list" id="target-list" role="group" aria-label="Perfis de alvo"></div>
+            <div class="row-actions">
+              <button type="button" class="link-btn" data-select="all">Ligar visíveis</button>
+              <button type="button" class="link-btn" data-select="none">Desligar visíveis</button>
+            </div>
+          </fieldset>
+
+          <fieldset class="group">
+            <legend>Comportamento</legend>
+            <label class="slider">
+              <span class="slider__head"><span>Agressividade</span><output class="mono" data-for="aggressiveness">50%</output></span>
+              <input type="range" name="aggressiveness" min="0" max="100" step="1" value="50" />
+            </label>
+            <label class="slider">
+              <span class="slider__head"><span>Variação Humana (Jitter)</span><output class="mono" data-for="jitterMs">120 ms</output></span>
+              <input type="range" name="jitterMs" min="0" max="500" step="5" value="120" />
+            </label>
+          </fieldset>
+
+          <fieldset class="group">
+            <legend>Módulos</legend>
+            <div class="modules" id="module-list"></div>
+          </fieldset>
+        </div>
+
+        <div class="pending-banner mono" id="strategy-dirty" role="status" hidden>
+          ● Alterações pendentes: clique em <b>Aplicar estratégia</b> para valer
+        </div>
+
+        <footer class="strategy__foot">
+          <button type="button" class="btn btn--ghost" id="strategy-revert">Reverter</button>
+          <button type="submit" class="btn btn--primary" id="strategy-apply">Aplicar estratégia</button>
+        </footer>
+      </form>
+    </section>
+
+    <!-- ================= ESPAÇO DE TRABALHO ================= -->
+    <section class="panel panel--map glass" aria-labelledby="h-map">
+      <header class="panel__head">
+        <h2 id="h-map">Espaço de Trabalho</h2>
+        <ul class="legend mono">
+          <li><i class="lg lg--agent"></i>agente</li>
+          <li><i class="lg lg--open"></i>alvo livre</li>
+          <li><i class="lg lg--proc"></i>processando</li>
+          <li><i class="lg lg--done"></i>concluído</li>
+        </ul>
+        <span class="mono muted" id="map-stats">—</span>
+      </header>
+      <div class="map" id="map">
+        <canvas id="map-canvas"></canvas>
+        <div class="tooltip glass mono" id="map-tooltip" hidden></div>
+      </div>
+    </section>
+
+    <!-- ================= CONTROLE DE MONSTROS ================= -->
+    <section class="panel panel--monsters glass" id="monster-panel" aria-labelledby="h-mon">
+      <header class="panel__head">
+        <h2 id="h-mon">Controle de Monstros</h2>
+        <span class="mono muted" id="mon-rev">—</span>
+      </header>
+
+      <div class="mon">
+        <!-- coluna 1: mapas -->
+        <div class="mon__col mon__maps">
+          <input type="search" class="input" id="map-search" placeholder="Buscar mapa…" autocomplete="off" aria-label="Buscar mapa" />
+          <ul class="map-list" id="map-list" aria-label="Mapas"></ul>
+        </div>
+
+        <!-- coluna 2: monstros do mapa -->
+        <div class="mon__col mon__list">
+          <div class="mon__toolbar">
+            <input type="search" class="input" id="mob-search" placeholder="Filtrar monstros…" autocomplete="off" aria-label="Filtrar monstros" />
+            <span class="mono muted" id="mob-count"></span>
+          </div>
+          <div class="mob-table" id="mob-table">
+            <p class="empty-hint">Escolha um mapa para listar os monstros.</p>
+          </div>
+        </div>
+
+        <!-- coluna 3: detalhes + drops do monstro selecionado -->
+        <div class="mon__col mon__detail" id="mob-detail">
+          <p class="empty-hint">Selecione um monstro para ver detalhes e drops.</p>
+        </div>
+      </div>
+
+      <div class="pending-banner mono" id="mon-dirty" role="status" hidden>
+        ● Regras pendentes em <b id="mon-dirty-map"></b>: clique em <b>Aplicar regras do mapa</b> para valer
+      </div>
+
+      <footer class="strategy__foot">
+        <button type="button" class="btn btn--ghost" id="mon-revert">Reverter</button>
+        <button type="button" class="btn btn--primary" id="mon-apply">Aplicar regras do mapa</button>
+      </footer>
+    </section>
+
+    <!-- ================= FLUXO DE EVENTOS ================= -->
+    <section class="panel panel--console glass" aria-labelledby="h-console">
+      <header class="panel__head">
+        <h2 id="h-console">Fluxo de Eventos</h2>
+        <div class="filters" role="group" aria-label="Filtrar por severidade">
+          <button type="button" class="chip chip--INFO" data-sev="INFO" aria-pressed="true">INFO <b>0</b></button>
+          <button type="button" class="chip chip--WARN" data-sev="WARN" aria-pressed="true">AVISO <b>0</b></button>
+          <button type="button" class="chip chip--CRITICAL" data-sev="CRITICAL" aria-pressed="true">CRÍTICO <b>0</b></button>
+        </div>
+        <div class="console-actions">
+          <button type="button" class="chip" id="log-follow" aria-pressed="true">Seguir</button>
+          <button type="button" class="chip" id="log-clear">Limpar</button>
+        </div>
+      </header>
+      <div class="console mono" id="console">
+        <ol class="log" id="log-list"></ol>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

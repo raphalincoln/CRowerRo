@@ -1,0 +1,11 @@
+# configuração local do preview (Claude)
+.claude/
+
+# fontes baixadas do rAthena para regenerar data/world.json
+rathena-src/
+
+# sistema / editores
+Thumbs.db
+.DS_Store
+.vscode/
+__pycache__/
