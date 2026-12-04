@@ -1,4 +1,5 @@
 import { esc, norm } from '../util/format.js';
+import { validMonsterStrategy } from '../core/monsterStrategy.js';
 
 /** Ações possíveis por monstro (valor no protocolo → rótulo/ajuda na tela). */
 export const MONSTER_ACTIONS = [
@@ -8,7 +9,11 @@ export const MONSTER_ACTIONS = [
   { id: 'avoid', label: 'Evitar', hint: 'Mantém distância e se afasta' },
   { id: 'retaliate', label: 'Revidar', hint: 'Só ataca se for atacado' },
 ];
-const ENGAGES = new Set(['attack', 'skill', 'retaliate']); // ações em que prioridade faz sentido
+const MOCK_ACTIONS = [
+  { id: 'strategy', label: 'Usar estratégia', hint: 'Executa a sequência configurada' },
+  { id: 'teleport', label: 'Teleportar', hint: 'Teleporta ao encontrar o monstro' },
+];
+const ENGAGES = new Set(['attack', 'skill', 'retaliate', 'strategy']);
 
 const defaultRule = (mob) => ({
   action: 'attack',
@@ -33,6 +38,7 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
  */
 export class MonsterControl {
   #bridge; #log;
+  #strategies;
   #el = {};
   #maps = [];
   #monsters = new Map();   // mapId -> monsters[] (cache de world.mapMonsters)
@@ -42,9 +48,10 @@ export class MonsterControl {
   #mapId = null;
   #mobId = null;
 
-  constructor(root, bridge, log) {
+  constructor(root, bridge, log, strategies = null) {
     this.#bridge = bridge;
     this.#log = log;
+    this.#strategies = strategies;
     const q = (s) => root.querySelector(s);
     this.#el = {
       mapSearch: q('#map-search'),
@@ -143,6 +150,12 @@ export class MonsterControl {
       const rule = this.#rule(this.#mobId);
       if (e.target.matches('[data-skill-level]')) {
         rule.skill = { ...(rule.skill ?? { name: '' }), level: Number(e.target.value) };
+      } else if (e.target.matches('[data-strategy]')) {
+        const selected = this.#strategies.items.find(({ name }) => name === e.target.value)
+          ?? (rule.strategy?.name === e.target.value ? rule.strategy : null);
+        rule.strategy = selected ? structuredClone(selected) : null;
+        this.#renderDetail();
+        el.detail.querySelector('[data-strategy]').focus();
       } else if (e.target.matches('[data-item]')) {
         rule.loot[e.target.dataset.item] = e.target.checked;
         this.#refreshRow(el.table.querySelector(`.mob[data-mob="${this.#mobId}"]`));
@@ -150,6 +163,16 @@ export class MonsterControl {
       this.#changed();
     });
     el.detail.addEventListener('click', (e) => {
+      if (e.target.closest('[data-create-strategy]')) {
+        const rule = this.#rule(this.#mobId);
+        this.#strategies.open((strategy) => {
+          rule.strategy = structuredClone(strategy);
+          this.#renderDetail();
+          el.detail.querySelector('[data-strategy]')?.focus();
+          this.#changed();
+        });
+        return;
+      }
       const btn = e.target.closest('[data-loot]');
       if (!btn) return;
       const rule = this.#rule(this.#mobId);
@@ -208,11 +231,14 @@ export class MonsterControl {
     const map = this.#mapId;
     if (!map) return;
     const rules = this.#drafts.get(map);
-    const missing = Object.entries(rules).find(([, r]) => r.action === 'skill' && !r.skill?.name);
+    const missing = Object.entries(rules).find(([, r]) =>
+      (r.action === 'skill' && !r.skill?.name) || (r.action === 'strategy' && !validMonsterStrategy(r.strategy)));
     if (missing) {
       this.#selectMob(Number(missing[0]));
-      this.#log('WARN', 'Informe o nome da habilidade antes de aplicar', 'monstros');
-      this.#el.detail.querySelector('[data-skill-name]')?.focus();
+      const isStrategy = missing[1].action === 'strategy';
+      this.#log('WARN', isStrategy ? 'Selecione ou crie uma estratégia antes de aplicar'
+        : 'Informe o nome da habilidade antes de aplicar', 'monstros');
+      this.#el.detail.querySelector(isStrategy ? '[data-strategy]' : '[data-skill-name]')?.focus();
       return;
     }
     const btn = this.#el.apply;
@@ -277,16 +303,20 @@ export class MonsterControl {
   #renderTable() {
     const mobs = this.#monsters.get(this.#mapId) ?? [];
     const rules = this.#drafts.get(this.#mapId);
+    const actions = this.#strategies ? [...MONSTER_ACTIONS, ...MOCK_ACTIONS] : MONSTER_ACTIONS;
     this.#el.table.innerHTML = mobs.map((m) => {
       const r = rules[m.id];
-      const seg = MONSTER_ACTIONS.map((a) => `<label title="${esc(a.hint)}">
+      const actionLabel = `Ação para ${esc(m.name)}`;
+      const available = actions.filter((a) => a.id !== 'avoid' && a.id !== 'retaliate' && a.id !== 'teleport'
+        && (!this.#strategies || a.id !== 'skill' || r.action === 'skill'));
+      const actionControl = `<div class="seg" role="radiogroup" aria-label="${actionLabel}">${available.map((a) => `<label title="${esc(a.hint)}">
           <input type="radio" name="act-${m.id}" value="${a.id}" ${r.action === a.id ? 'checked' : ''} />
-          <span>${esc(a.label)}</span></label>`).join('');
+          <span>${esc(a.label)}</span></label>`).join('')}</div>`;
       const prio = [1, 2, 3, 4, 5].map((p) => `<option value="${p}" ${r.priority === p ? 'selected' : ''}>${p}</option>`).join('');
       return `<div class="mob${m.id === this.#mobId ? ' is-selected' : ''}" data-mob="${m.id}" data-action="${r.action}" data-label="${esc(norm(m.name))}">
         <button type="button" class="mob__name"><strong>${esc(m.name)}</strong>
           <span>ID ${m.id} · Nv ${m.level} · ×${m.count}${m.boss ? ' · <b class="boss">★ chefe</b>' : ''}</span></button>
-        <div class="seg" role="radiogroup" aria-label="Ação para ${esc(m.name)}">${seg}</div>
+        ${actionControl}
         <label class="prio" title="1 = mais alta">Prioridade
           <select data-prio aria-label="Prioridade de ${esc(m.name)}" ${ENGAGES.has(r.action) ? '' : 'disabled'}>${prio}</select></label>
         <span class="mob__loot mono" title="Itens marcados para pegar">${this.#lootLabel(m, r)}</span>
@@ -329,7 +359,8 @@ export class MonsterControl {
       return;
     }
     const r = this.#rule(mob.id);
-    const action = MONSTER_ACTIONS.find((a) => a.id === r.action);
+    const action = [...MONSTER_ACTIONS, ...MOCK_ACTIONS].find((a) => a.id === r.action);
+    const strategy = r.action === 'strategy' && this.#strategies ? this.#renderStrategy(r.strategy) : '';
     const skill = r.action === 'skill'
       ? `<div class="mob-skill">
           <label>Habilidade
@@ -351,15 +382,34 @@ export class MonsterControl {
         <strong>${esc(mob.name)}${mob.boss ? ' <b class="boss">★ chefe</b>' : ''}</strong>
         <span>ID ${mob.id} · Nv ${mob.level} · HP ${mob.hp.toLocaleString('pt-BR')} · ×${mob.count} no mapa</span>
         <span>${esc(mob.element)} · ${esc(mob.race)} · ${esc(mob.size)}</span>
-        <span>Ação: ${esc(action.label)}${ENGAGES.has(r.action) ? ` · prioridade ${r.priority}` : ''}</span>
+        <span>Ação: ${esc(action?.label ?? r.action)}${ENGAGES.has(r.action) ? ` · prioridade ${r.priority}` : ''}</span>
       </div>
       ${skill}
+      ${strategy}
       <div class="drops-head">
         <h3>Drops · pegar?</h3>
         <button type="button" class="link-btn" data-loot="all">Pegar todos</button>
         <button type="button" class="link-btn" data-loot="none">Nenhum</button>
       </div>
       <ul class="drops">${drops}</ul>`;
+  }
+
+  #renderStrategy(strategy) {
+    const items = this.#strategies.items;
+    const choices = strategy && !items.some(({ name }) => name === strategy.name)
+      ? [...items, strategy] : items;
+    const steps = validMonsterStrategy(strategy) ? strategy.steps.map((step) => `<li>${step.repeat}×
+      ${step.type === 'attack' ? 'Ataque normal' : `${esc(step.skill)} (nível ${step.level})`}</li>`).join('') : '';
+    return `<div class="mob-strategy">
+      <label>Estratégia salva
+        <select data-strategy>
+          <option value="">Selecione uma estratégia</option>
+          ${choices.map(({ name }) => `<option value="${esc(name)}"${name === strategy?.name ? ' selected' : ''}>${esc(name)}</option>`).join('')}
+        </select>
+      </label>
+      <button class="btn" type="button" data-create-strategy>Definir estratégia</button>
+      ${steps ? `<ol>${steps}</ol>` : ''}
+    </div>`;
   }
 
   #syncFooter() {

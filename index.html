@@ -8,8 +8,48 @@
   <script type="module" src="js/main.js"></script>
 </head>
 <body data-state="IDLE">
+  <main id="access-screen" class="access-screen">
+    <form id="access-form" class="access-form glass" aria-labelledby="access-title" autocomplete="off">
+      <div class="brand">
+        <span class="brand__mark" aria-hidden="true"></span>
+        <div class="brand__text"><strong>SAPD</strong><span>Torre de Controle</span></div>
+      </div>
+      <h1 id="access-title">Perfil de acesso</h1>
+      <p class="muted">Modo simulador. Use dados fictícios para testar a entrada.</p>
+      <label for="access-login">Login</label>
+      <input id="access-login" required spellcheck="false" autocapitalize="none" />
+      <label for="access-password">Senha</label>
+      <div class="access-password">
+        <input id="access-password" type="password" autocomplete="new-password" required />
+        <button class="btn" id="access-password-toggle" type="button" aria-controls="access-password">Mostrar</button>
+      </div>
+      <div class="access-grid">
+        <div>
+          <label for="access-adf">ADF</label>
+          <input id="access-adf" type="password" required aria-describedby="access-adf-help" />
+          <small id="access-adf-help" class="muted">Informe um novo código a cada entrada.</small>
+        </div>
+        <div>
+          <label for="access-pin">PIN (se necessário)</label>
+          <input id="access-pin" type="password" inputmode="numeric" />
+        </div>
+      </div>
+      <label for="access-character-mode">Selecionar personagem por</label>
+      <select id="access-character-mode">
+        <option value="name">Nome</option>
+        <option value="slot">Slot</option>
+      </select>
+      <label id="access-character-label" for="access-character">Nome do personagem</label>
+      <input id="access-character" required />
+      <div class="access-actions">
+        <button class="btn" type="button" id="access-save">Salvar perfil</button>
+        <button class="btn btn--primary" type="submit">Entrar</button>
+      </div>
+      <p id="access-status" class="muted" role="status"></p>
+    </form>
+  </main>
   <!-- ================= BARRA SUPERIOR ================= -->
-  <header class="topbar glass">
+  <header class="topbar glass" hidden>
     <div class="brand">
       <span class="brand__mark" aria-hidden="true"></span>
       <div class="brand__text">
@@ -45,7 +85,7 @@
     </div>
   </header>
 
-  <main class="layout">
+  <main class="layout" hidden>
     <!-- ================= AGENTE PRINCIPAL ================= -->
     <section class="panel panel--status glass" id="status-panel" aria-labelledby="h-status">
       <header class="panel__head">
@@ -283,5 +323,20 @@
       </div>
     </section>
   </main>
+  <dialog id="monster-strategy-editor" class="strategy-editor glass" aria-labelledby="monster-strategy-title">
+    <form>
+      <h2 id="monster-strategy-title">Nova estratégia</h2>
+      <label>Nome da estratégia
+        <input id="monster-strategy-name" required maxlength="60" placeholder="Ex.: GolpeFulminante" />
+      </label>
+      <ol></ol>
+      <button class="btn" type="button" data-add-step>Adicionar etapa</button>
+      <p class="muted" role="status"></p>
+      <div class="access-actions">
+        <button class="btn" type="button" data-close-editor>Cancelar</button>
+        <button class="btn btn--primary" type="submit">Salvar estratégia</button>
+      </div>
+    </form>
+  </dialog>
 </body>
 </html>

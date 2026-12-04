@@ -10,6 +10,7 @@
  */
 
 import { SAMPLE_MAPS, SAMPLE_MONSTERS } from './sampleWorld.js';
+import { validMonsterStrategy } from '../core/monsterStrategy.js';
 
 /**
  * Dados do mundo: data/world.json (gerado por tools/build_world.py a partir do
@@ -36,7 +37,7 @@ async function getWorld() {
 }
 
 const TICK_MS = 100;
-const MON_ACTIONS = ['attack', 'skill', 'ignore', 'avoid', 'retaliate'];
+const MON_ACTIONS = ['attack', 'skill', 'ignore', 'avoid', 'retaliate', 'strategy', 'teleport'];
 const AGENT_COUNT = 5;
 const TARGET_COUNT = 14;
 
@@ -397,6 +398,7 @@ async function validateMonsterRules(map, rules) {
     if (!MON_ACTIONS.includes(r.action)) return `ação inválida para ${mobId}: ${r.action}`;
     if (!(r.priority >= 1 && r.priority <= 5)) return `prioridade fora de [1,5] para ${mobId}`;
     if (r.action === 'skill' && !r.skill?.name) return `monstro ${mobId}: ação "habilidade" exige o nome da habilidade`;
+    if (r.action === 'strategy' && !validMonsterStrategy(r.strategy)) return `estratégia inválida para o monstro ${mobId}`;
   }
   return null;
 }

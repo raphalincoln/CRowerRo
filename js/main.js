@@ -16,16 +16,23 @@ import { createInitialState, reduce } from './core/store.js';
 import { StatusPanel } from './ui/StatusPanel.js';
 import { CharacterPanel } from './ui/CharacterPanel.js';
 import { MonsterControl } from './ui/MonsterControl.js';
+import { MonsterStrategies } from './ui/MonsterStrategies.js';
 import { EventConsole } from './ui/EventConsole.js';
 import { StrategyMatrix } from './ui/StrategyMatrix.js';
 import { NavMap } from './ui/NavMap.js';
 import { Controls } from './ui/Controls.js';
+import { waitForAccess } from './ui/AccessProfile.js';
 
 const $ = (s) => document.querySelector(s);
 
 async function boot() {
   // Sem host nativo (ou ?mock na URL) → carrega o mock. Em produção este import nunca roda.
-  const useMock = !window.nativeCore || new URLSearchParams(location.search).has('mock');
+  const params = new URLSearchParams(location.search);
+  const useMock = !window.nativeCore || params.has('mock');
+  if (useMock && !params.has('autostart')) await waitForAccess($('#access-form'));
+  $('#access-screen').hidden = true;
+  $('.topbar').hidden = false;
+  $('.layout').hidden = false;
   if (useMock) {
     const { installMockCore } = await import('./mock/mockNativeCore.js');
     installMockCore();
@@ -40,7 +47,8 @@ async function boot() {
   const log = (sev, msg, src) => eventConsole.log(sev, msg, src);
   const status = new StatusPanel($('#status-panel'));
   const character = new CharacterPanel($('#char-panel'));
-  const monsters = new MonsterControl($('#monster-panel'), bridge, log);
+  const monsterStrategies = useMock ? new MonsterStrategies($('#monster-strategy-editor')) : null;
+  const monsters = new MonsterControl($('#monster-panel'), bridge, log, monsterStrategies);
   const strategy = new StrategyMatrix($('#strategy-form'), bridge, log);
   const map = new NavMap($('#map'), $('#map-stats'));
   const controls = new Controls({ bar: $('#controls'), badge: $('#sys-state'), bridge, enqueue, log });
