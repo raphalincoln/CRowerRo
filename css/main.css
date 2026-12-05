@@ -86,6 +86,11 @@ body[data-state="ERROR"]   { --state: var(--red);   --state-dim: var(--red-dim);
 .access-password { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
 .access-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
 #access-status:empty { display: none; }
+.lab-profile-form { display: grid; gap: 8px; border-top: 1px solid var(--line); padding-top: 8px; }
+.lab-profile-form label { display: grid; gap: 4px; }
+.lab-profile-sessions { display: grid; gap: 8px; padding: 0; list-style: none; }
+.lab-profile-sessions li { display: grid; gap: 6px; border-top: 1px solid var(--line); padding-top: 8px; }
+.lab-profile-sessions:empty, #lab-profile-feedback:empty { display: none; }
 
 html, body { height: 100%; }
 body {
@@ -404,6 +409,48 @@ body[data-state="RUNNING"] .panel--status { animation: glow 2.4s ease-in-out inf
 
 .map { position: relative; flex: 1; min-height: 0; }
 .map canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.test-arena {
+  position: absolute; inset: 0; display: flex; flex-direction: column;
+  justify-content: space-between; padding: 14px; overflow: auto;
+  background: radial-gradient(ellipse at 50% 70%, rgba(42, 122, 101, .26), transparent 70%), var(--bg-deep);
+}
+.test-arena__field {
+  flex: 1; display: grid; grid-template-columns: 1fr 1fr;
+  align-items: center; gap: 12px; min-height: 112px;
+  background-image: linear-gradient(var(--line) 1px, transparent 1px),
+    linear-gradient(90deg, var(--line) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+.test-arena__unit { position: relative; display: grid; justify-items: center; align-content: center; gap: 5px; text-align: center; }
+.test-arena__unit strong { font-size: 12px; }
+.test-arena__apprentice, .test-arena__poring { position: relative; width: 52px; height: 44px; }
+.test-arena__apprentice::before {
+  content: ''; position: absolute; left: 18px; top: 0; width: 16px; height: 16px;
+  border-radius: 50%; background: #edc9aa;
+}
+.test-arena__apprentice i {
+  position: absolute; left: 11px; bottom: 0; width: 30px; height: 27px;
+  border-radius: 12px 12px 4px 4px; background: #30a7d4;
+  border-bottom: 5px solid #19678a;
+}
+.test-arena__poring {
+  height: 38px; border-radius: 55% 55% 38% 38%; border: 2px solid #e9a9ba;
+  background: radial-gradient(ellipse at 32% 24%, #ffe6ec, #e18aaa 57%, #9d3e66);
+}
+.test-arena__poring::before, .test-arena__poring::after {
+  content: ''; position: absolute; top: 17px; width: 4px; height: 5px;
+  border-radius: 50%; background: #411627;
+}
+.test-arena__poring::before { left: 15px; }
+.test-arena__poring::after { right: 15px; }
+.test-arena[data-defeated] .test-arena__poring { opacity: .35; filter: grayscale(.8); }
+.test-arena progress { width: min(100%, 96px); height: 8px; accent-color: #ed7397; }
+.test-arena__impact {
+  position: absolute; top: -18px; z-index: 1; opacity: 0;
+  color: #ffbf77; font: 800 21px var(--font-mono); pointer-events: none;
+}
+.test-arena__controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding-top: 8px; }
+#test-combat-status { font-size: 11px; }
 .map.is-hover canvas { cursor: pointer; }
 .map::after {
   content: attr(data-overlay);

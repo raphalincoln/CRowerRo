@@ -1,0 +1,48 @@
+-	script	CRowerRoPoringLab	-1,{
+OnInit:
+    query_sql("DELETE FROM crowerro_map_presence");
+    initnpctimer;
+    end;
+
+OnPCLoginEvent:
+    .@id = getcharid(0);
+    .@map$ = escape_sql(strcharinfo(3));
+    query_sql("INSERT INTO crowerro_map_presence (character_id,map_name) VALUES ("+.@id+",'"+.@map$+"') ON DUPLICATE KEY UPDATE map_name=VALUES(map_name)");
+    end;
+
+OnPCLogoutEvent:
+    query_sql("DELETE FROM crowerro_map_presence WHERE character_id="+getcharid(0));
+    end;
+
+OnTimer1000:
+    initnpctimer;
+    if (query_sql("SELECT account_id, character_id FROM crowerro_poring_trial WHERE id=1 AND expires_at > UNIX_TIMESTAMP()", .@account, .@character) != 1)
+        end;
+
+    query_sql("UPDATE crowerro_poring_trial SET expires_at=0 WHERE id=1");
+    if (!isloggedin(.@account, .@character) || !attachrid(.@account))
+        end;
+    if (strcharinfo(0) != "Aprendiz Lab" || strcharinfo(3) != "prt_fild08" || Hp <= 0) {
+        detachrid;
+        end;
+    }
+    getmapxy(.@map$, .@x, .@y, BL_PC);
+    detachrid;
+
+    .@count = getareaunits(BL_MOB, .@map$, .@x - 12, .@y - 12, .@x + 12, .@y + 12, .@mobs[0]);
+    .@best = 10000;
+    for (.@i = 0; .@i < .@count; .@i++) {
+        if (getunitdata(.@mobs[.@i], .@data) == -1 || .@data[UMOB_CLASS] != 1002 || .@data[UMOB_HP] <= 0)
+            continue;
+        .@dx = .@data[UMOB_X] - .@x;
+        .@dy = .@data[UMOB_Y] - .@y;
+        .@distance = .@dx * .@dx + .@dy * .@dy;
+        if (.@distance < .@best) {
+            .@best = .@distance;
+            .@target = .@mobs[.@i];
+        }
+    }
+    if (.@target && unitattack(.@account, .@target, 0))
+        debugmes "[CRowerRo] Aprendiz Lab: ataque de teste solicitado ao Poring.";
+    end;
+}

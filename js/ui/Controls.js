@@ -24,8 +24,9 @@ export class Controls {
   #bridge; #enqueue; #log;
   #last = null;
   #connected = false;
+  #planSequence;
 
-  constructor({ bar, badge, bridge, enqueue, log }) {
+  constructor({ bar, badge, bridge, enqueue, log, planSequence }) {
     this.#buttons = [...bar.querySelectorAll('[data-cmd]')];
     this.#start = bar.querySelector('[data-cmd="sequence.start"]');
     this.#badge = badge;
@@ -34,6 +35,7 @@ export class Controls {
     this.#bridge = bridge;
     this.#enqueue = enqueue;
     this.#log = log;
+    this.#planSequence = planSequence;
 
     for (const btn of this.#buttons) btn.addEventListener('click', () => this.#run(btn));
     this.#buttons.forEach((b) => { b.disabled = true; });
@@ -46,6 +48,10 @@ export class Controls {
 
   async #run(btn) {
     const cmd = btn.dataset.cmd;
+    if (cmd === 'sequence.start' && this.#planSequence) {
+      this.#planSequence();
+      return;
+    }
     // reinicia a animação de "press" mesmo em cliques seguidos
     btn.classList.remove('is-pressed');
     void btn.offsetWidth;
@@ -73,7 +79,10 @@ export class Controls {
     this.#badge.classList.toggle('is-pending', !!sys.pending);
 
     const rules = ENABLED[sys.state];
-    for (const b of this.#buttons) b.disabled = !this.#connected || !!sys.pending || !rules[b.dataset.cmd];
+    for (const b of this.#buttons) {
+      const unsupported = this.#planSequence && b !== this.#start;
+      b.disabled = !this.#connected || !!sys.pending || !rules[b.dataset.cmd] || !!unsupported;
+    }
     this.#start.textContent = sys.state === 'PAUSED' ? '▶ Retomar' : '▶ Iniciar Sequência';
   }
 }

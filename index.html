@@ -5,9 +5,76 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SAPD · Torre de Controle</title>
   <link rel="stylesheet" href="css/main.css" />
-  <script type="module" src="js/main.js"></script>
+  <script type="module" src="js/main.js?v=desktop"></script>
 </head>
 <body data-state="IDLE">
+  <main id="test-server-screen" class="access-screen" hidden>
+    <section class="access-form glass" aria-labelledby="test-server-title">
+      <h1 id="test-server-title">Servidor de teste Rust</h1>
+      <p class="muted">Use os dados fictícios abaixo. Altere um campo para conferir como a Torre exibe uma falha.</p>
+      <form class="lab-profile-form" autocomplete="off">
+        <label>Usuário fictício <input name="login" required /></label>
+        <label>Senha fictícia <input name="password" type="password" required /></label>
+        <label>PIN fictício <input name="pin" type="password" inputmode="numeric" required /></label>
+        <label>Selecionar por
+          <select name="mode"><option value="name">Nome</option><option value="slot">Slot</option></select>
+        </label>
+        <label for="test-character" id="test-character-label">Nome do personagem</label>
+        <input name="character" id="test-character" required />
+        <button class="btn btn--primary" type="submit" disabled>Testar entrada</button>
+      </form>
+      <ol class="lab-profile-sessions" aria-label="Etapas do teste">
+        <li>Login <span data-test-step>Aguardando</span></li>
+        <li>PIN <span data-test-step>Aguardando</span></li>
+        <li>Personagem <span data-test-step>Aguardando</span></li>
+        <li>Mapa <span data-test-step>Aguardando</span></li>
+      </ol>
+      <p role="status"></p>
+      <a href="/" data-test-dashboard hidden>Abrir Torre de teste</a>
+      <a href="/">Voltar aos perfis do rAthena</a>
+    </section>
+  </main>
+  <main id="lab-profile-screen" class="access-screen" hidden>
+    <section class="access-form glass" aria-labelledby="lab-profile-title">
+      <div class="brand">
+        <span class="brand__mark" aria-hidden="true"></span>
+        <div class="brand__text"><strong>SAPD</strong><span>Torre de Controle</span></div>
+      </div>
+      <h1 id="lab-profile-title">Entrar no jogo</h1>
+      <label for="lab-profile-client">Cliente local</label>
+      <select id="lab-profile-client">
+        <option value="offline">Ragnarok Offline</option>
+        <option value="lab">Goro · laboratório rAthena</option>
+      </select>
+      <label for="lab-profile-select">Perfil salvo</label>
+      <select id="lab-profile-select" aria-describedby="lab-profile-hint"></select>
+      <p id="lab-profile-hint" class="muted">Selecione um perfil e clique em OK para abrir o aplicativo do jogo.</p>
+      <div class="access-actions">
+        <button class="btn" id="lab-profile-new" type="button">Novo perfil</button>
+        <button class="btn btn--primary" id="lab-profile-open" type="button" disabled>OK · abrir jogo</button>
+      </div>
+      <form id="lab-profile-form" class="lab-profile-form" autocomplete="off" hidden>
+        <label>Nome do perfil <input name="name" required maxlength="60" /></label>
+        <label>Usuário <input name="login" required maxlength="24" autocapitalize="none" /></label>
+        <label>Senha <input name="password" type="password" required maxlength="32" autocomplete="new-password" /></label>
+        <label id="lab-profile-pin" hidden>PIN <input name="pin" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" disabled /></label>
+        <label>Selecionar personagem por
+          <select name="mode"><option value="name">Nome</option><option value="slot">Slot</option></select>
+        </label>
+        <label for="lab-profile-character" id="lab-profile-character-label">Nome do personagem</label>
+        <input id="lab-profile-character" name="character" required maxlength="30" />
+        <p class="muted">Os dados de acesso são salvos em texto puro no TXT local.</p>
+        <div class="access-actions">
+          <button class="btn" id="lab-profile-cancel" type="button">Cancelar</button>
+          <button class="btn btn--primary" type="submit">Salvar perfil</button>
+        </div>
+      </form>
+      <p id="lab-profile-feedback" role="status"></p>
+      <ul id="lab-profile-sessions" class="lab-profile-sessions" aria-label="Sessões de jogo" aria-live="polite"></ul>
+      <a href="/?consulta">Consultar laboratório</a>
+      <a href="/?ensaio">Testar login no servidor Rust</a>
+    </section>
+  </main>
   <main id="access-screen" class="access-screen">
     <form id="access-form" class="access-form glass" aria-labelledby="access-title" autocomplete="off">
       <div class="brand">
@@ -82,6 +149,11 @@
       <span class="mock-tools__tag">SIMULADOR</span>
       <button type="button" data-mock="fault">Injetar falha</button>
       <button type="button" data-mock="gap">Perder eventos</button>
+    </div>
+    <div class="mock-tools mono" id="lab-tools" hidden>
+      <span class="mock-tools__tag">LABORATÓRIO · DADOS SALVOS</span>
+      <button type="button" id="lab-refresh">Atualizar consulta</button>
+      <button type="button" id="lab-poring" disabled>Testar ataque a Poring</button>
     </div>
   </header>
 
@@ -260,6 +332,24 @@
       <div class="map" id="map">
         <canvas id="map-canvas"></canvas>
         <div class="tooltip glass mono" id="map-tooltip" hidden></div>
+        <div class="test-arena" id="test-arena" hidden>
+          <div class="test-arena__field">
+            <div class="test-arena__unit">
+              <div class="test-arena__apprentice" aria-hidden="true"><i></i></div>
+              <strong>Aprendiz Rust</strong>
+            </div>
+            <div class="test-arena__unit test-arena__target">
+              <span class="test-arena__impact" aria-hidden="true"></span>
+              <div class="test-arena__poring" aria-hidden="true"><i></i></div>
+              <strong>Poring de teste</strong>
+              <progress id="test-target-hp" aria-label="HP do Poring de teste" max="1" value="1"></progress>
+            </div>
+          </div>
+          <div class="test-arena__controls">
+            <span id="test-combat-status" class="mono" role="status"></span>
+            <button type="button" class="btn btn--primary" id="test-attack" disabled>Atacar Poring de teste</button>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -323,6 +413,22 @@
       </div>
     </section>
   </main>
+  <dialog id="sequence-planner" class="strategy-editor glass" aria-labelledby="sequence-planner-title">
+    <form class="lab-profile-form">
+      <h2 id="sequence-planner-title">Iniciar sequência</h2>
+      <label>Mapa de destino <select name="map" required></select></label>
+      <p data-map-target class="muted"></p>
+      <label>Ação ao chegar <select name="action"></select></label>
+      <button type="button" class="btn" data-create>Definir estratégia</button>
+      <p class="muted">O Aprendiz de teste usa ataques normais.</p>
+      <p role="status"></p>
+      <div class="access-actions">
+        <button type="button" class="btn" data-cancel>Cancelar</button>
+        <button type="submit" class="btn btn--primary">Confirmar sequência</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="monster-strategy-editor" class="strategy-editor glass" aria-labelledby="monster-strategy-title">
     <form>
       <h2 id="monster-strategy-title">Nova estratégia</h2>

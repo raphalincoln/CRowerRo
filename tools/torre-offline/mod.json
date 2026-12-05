@@ -1,0 +1,7 @@
+{
+  "name": "torre-offline",
+  "version": "1.0.0",
+  "author": "CRowerRo",
+  "description": "Abre no Ragnarök Offline o perfil escolhido na Torre local.",
+  "requires": { "app": ">=1.8.5", "era": "any" }
+}

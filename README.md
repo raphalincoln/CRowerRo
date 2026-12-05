@@ -16,6 +16,44 @@ Botões do mock na barra superior:
 - **Inject fault**: leva o core para `ERROR`.
 - **Drop events**: descarta 5 `seq`, o que dispara a ressincronização por snapshot.
 
+## Consultar o laboratório pelo Core Rust
+
+Com o laboratório iniciado, execute na raiz do CRowerRo:
+
+```powershell
+cargo run --manifest-path core/Cargo.toml
+```
+
+Abra `http://127.0.0.1:5174/` para criar ou escolher um perfil. O Core guarda os TXTs em `%LOCALAPPDATA%\CRowerRo\perfis` por padrão. Cada arquivo guarda `NOME`, `USUARIO`, `SENHA`, `PIN` e `PERSONAGEM` ou `SLOT`. Senha e PIN ficam em texto puro. A lista de perfis enviada à UI contém somente nome, usuário e seleção de personagem.
+
+Com **Ragnarok Offline** selecionado, cadastre usuário, senha e personagem por nome ou slot. O formulário dispensa o PIN nesse modo. Escolha o perfil salvo e clique em **OK · abrir jogo**. O Core abre o aplicativo instalado no Windows e aguarda a entrada no mapa. Copie a pasta `tools/torre-offline` para `%APPDATA%/Ragnarok Offline/state/mods` e reinicie o jogo com as portas locais configuradas. O aplicativo recebe as credenciais uma vez pelo Core local.
+
+O seletor **Goro · laboratório rAthena** mantém o fluxo do laboratório. O Goro 0.25.1 não envia o PIN exigido por esse servidor. Nesse caso, abrir a janela deixa a sessão pendente até o laboratório registrar a entrada no mapa.
+
+Nas sessões do Ragnarok Offline, **Atacar monstro próximo** envia a ação à extensão do cliente desse perfil. O cliente usa a ação nativa de combate e informa o dano confirmado pelo jogo. Mantenha cada cliente em uma janela aberta. A ação nativa recusa páginas ocultas ou minimizadas e situações em que o jogo bloqueia o movimento.
+
+**Iniciar caça** mantém o ataque contínuo do cliente no alvo atual enquanto ele estiver vivo. Quando o alvo some, o cliente procura outro nas proximidades. Sem alvo alcançável, percorre trechos curtos do mapa e verifica novamente. **Parar caça** encerra a busca e o envio de novas ações. Um ataque contínuo já aceito pelo jogo pode terminar o combate atual.
+
+Abra `http://127.0.0.1:5174/?consulta` para consultar o registro salvo da conta de teste sem abrir o cliente. **Atualizar consulta** carrega um novo snapshot. Os controles de sequência e a aplicação de regras ficam desabilitados nesse modo.
+
+O Controle de Monstros lista os mapas da configuração do laboratório consultada na inicialização do Core. A contagem vem do catálogo estático. Um mapa com zero indica ausência de monstros nesse catálogo.
+
+O host de desenvolvimento escuta somente no próprio PC. Ele usa o cliente MariaDB e o perfil `crowerro-readonly.cnf` do laboratório para ler a view `crowerro_character_snapshot`. Por padrão, procura o laboratório em `../work/rathena-lab` a partir da raiz do CRowerRo. Use a variável `CROWERRO_LAB_DIR` para indicar outra pasta. O perfil de leitura fica na pasta do laboratório.
+
+Para voltar à demonstração na mesma porta, abra `http://127.0.0.1:5174/?mock`.
+
+## Ensaiar a entrada no servidor Rust
+
+Abra `http://127.0.0.1:5174/?ensaio` e clique em **Testar entrada**. O Core atende as etapas de login, PIN, seleção por nome ou slot e entrada em um mapa sintético. Com os dados fictícios preenchidos, a Torre abre o snapshot do **Aprendiz Rust** em `campo_teste`. Troque o PIN ou o nome para verificar a recusa no ponto correto.
+
+O ensaio roda na mesma porta local do Core e mantém sessões temporárias em memória. Ele funciona sem cliente de jogo ou banco do laboratório. As credenciais fictícias e o mapa sintético pertencem apenas ao ensaio.
+
+### Ensaio de ataque no laboratório
+
+Em uma instalação local com o perfil de leitura configurado, execute `pwsh -NoProfile -File core/lab/install-poring.ps1` para preparar o comando e instalar o roteiro. A instalação verifica se não há personagens conectados e reinicia apenas o servidor de mapas.
+
+Com o **Aprendiz Lab** conectado em `prt_fild08`, clique em **Testar ataque a Poring**. A solicitação expira em poucos segundos. O roteiro do rAthena procura um Poring comum perto do personagem e pede um ataque normal. O console da Torre registra o envio da solicitação. O registro de execução fica no servidor de mapas. Use um cliente de laboratório autorizado, compatível com a versão do servidor.
+
 ## Dados do mundo (rAthena Renewal)
 
 `data/world.json` é gerado por `tools/build_world.py` a partir do rAthena (GPL-3.0). Ele tem 381 mapas, 1.336 monstros e os drops com chance. O simulador serve esse arquivo em `world.listMaps` e `world.mapMonsters`; sem ele, usa `js/mock/sampleWorld.js`.

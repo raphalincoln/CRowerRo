@@ -51,7 +51,8 @@ export class CharacterPanel {
     el.cls.textContent = c.className ?? '—';
     el.blv.textContent = c.baseLevel ?? '—';
     el.jlv.textContent = c.jobLevel ?? '—';
-    el.email.textContent = c.email ?? '—';
+    el.email.textContent = c.source === 'test-server' ? `Slot ${c.slot} · Servidor de teste`
+      : c.source === 'lab-saved' ? `Slot ${c.slot} · Dados salvos` : c.email ?? '—';
     el.map.textContent = c.map ?? '—';
     el.pos.textContent = c.x != null ? `${c.x}, ${c.y}` : '—';
     el.items.textContent = c.items != null ? `${c.items}/${c.itemsMax ?? '—'}` : '—';
@@ -61,10 +62,11 @@ export class CharacterPanel {
     const hpPct = pct(c.hp, c.hpMax);
     this.#set('hp', hpPct, `${nf.format(c.hp ?? 0)} / ${nf.format(c.hpMax ?? 0)}`, healthColor(hpPct));
     this.#set('sp', pct(c.sp, c.spMax), `${nf.format(c.sp ?? 0)} / ${nf.format(c.spMax ?? 0)}`);
-    this.#set('baseExp', (c.baseExp ?? 0) * 100, `${((c.baseExp ?? 0) * 100).toFixed(2)}%`);
-    this.#set('jobExp', (c.jobExp ?? 0) * 100, `${((c.jobExp ?? 0) * 100).toFixed(2)}%`);
+    this.#set('baseExp', (c.baseExp ?? 0) * 100, c.baseExp == null && c.source === 'lab-saved' ? '—' : `${((c.baseExp ?? 0) * 100).toFixed(2)}%`);
+    this.#set('jobExp', (c.jobExp ?? 0) * 100, c.jobExp == null && c.source === 'lab-saved' ? '—' : `${((c.jobExp ?? 0) * 100).toFixed(2)}%`);
     const wPct = pct(c.weight, c.weightMax);
-    this.#set('weight', wPct, `${nf.format(c.weight ?? 0)} / ${nf.format(c.weightMax ?? 0)} (${Math.round(wPct)}%)`, weightColor(wPct));
+    this.#set('weight', wPct, c.weight == null && c.source === 'lab-saved' ? '—' :
+      `${nf.format(c.weight ?? 0)} / ${nf.format(c.weightMax ?? 0)} (${Math.round(wPct)}%)`, weightColor(wPct));
   }
 
   /** Barra via scaleX (só compositing). `color` opcional sobrescreve a cor do CSS. */

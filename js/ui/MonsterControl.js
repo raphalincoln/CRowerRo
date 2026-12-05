@@ -39,6 +39,7 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 export class MonsterControl {
   #bridge; #log;
   #strategies;
+  #readOnly;
   #el = {};
   #maps = [];
   #monsters = new Map();   // mapId -> monsters[] (cache de world.mapMonsters)
@@ -48,10 +49,11 @@ export class MonsterControl {
   #mapId = null;
   #mobId = null;
 
-  constructor(root, bridge, log, strategies = null) {
+  constructor(root, bridge, log, strategies = null, readOnly = false) {
     this.#bridge = bridge;
     this.#log = log;
     this.#strategies = strategies;
+    this.#readOnly = readOnly;
     const q = (s) => root.querySelector(s);
     this.#el = {
       mapSearch: q('#map-search'),
@@ -75,11 +77,11 @@ export class MonsterControl {
     try {
       this.#maps = await this.#bridge.invoke('world.listMaps');
       this.#renderMaps();
-      // origem dos dados (opcional no core): aparece no placeholder da busca
+      this.#el.mapSearch.placeholder = `Buscar entre ${this.#maps.length} mapas…`;
+      // Origem do catálogo de monstros, quando informada pelo Core.
       const src = await this.#bridge.invoke('world.source').catch(() => null);
       if (src) {
-        this.#el.mapSearch.placeholder = `Buscar entre ${this.#maps.length} mapas…`;
-        this.#el.mapSearch.title = `Fonte: ${src.repo}${src.commit ? ` @ ${src.commit} (${src.date})` : ''}`;
+        this.#el.mapSearch.title = `Catálogo de monstros: ${src.repo}${src.commit ? ` @ ${src.commit} (${src.date})` : ''}`;
       }
     } catch (err) {
       this.#log('CRITICAL', `Falha ao carregar mapas: ${err.message}`, 'monstros');
@@ -124,6 +126,7 @@ export class MonsterControl {
       if (row && !e.target.closest('.seg, .prio')) this.#selectMob(Number(row.dataset.mob));
     });
     el.table.addEventListener('change', (e) => {
+      if (this.#readOnly) return;
       const row = e.target.closest('.mob');
       if (!row) return;
       const rule = this.#rule(Number(row.dataset.mob));
@@ -295,7 +298,7 @@ export class MonsterControl {
           const cls = ['map-item', this.#isDirty(m.id) && 'is-dirty', this.#applied[m.id] && 'is-applied'].filter(Boolean).join(' ');
           return `<li><button type="button" class="${cls}" data-map="${esc(m.id)}" aria-current="${m.id === this.#mapId}">
             <span class="map-item__name">${esc(m.name)}</span>
-            <span class="map-item__meta">${m.name !== m.id ? `${esc(m.id)} · ` : ''}${m.monsterCount} monstros</span></button></li>`;
+          <span class="map-item__meta">${m.name !== m.id ? `${esc(m.id)} · ` : ''}${m.monsterCount} ${m.monsterCount === 1 ? 'monstro' : 'monstros'}</span></button></li>`;
         }).join('')
       : '<li class="empty-hint">Nenhum mapa encontrado.</li>';
   }
@@ -310,7 +313,7 @@ export class MonsterControl {
       const available = actions.filter((a) => a.id !== 'avoid' && a.id !== 'retaliate' && a.id !== 'teleport'
         && (!this.#strategies || a.id !== 'skill' || r.action === 'skill'));
       const actionControl = `<div class="seg" role="radiogroup" aria-label="${actionLabel}">${available.map((a) => `<label title="${esc(a.hint)}">
-          <input type="radio" name="act-${m.id}" value="${a.id}" ${r.action === a.id ? 'checked' : ''} />
+          <input type="radio" name="act-${m.id}" value="${a.id}" ${r.action === a.id ? 'checked' : ''} ${this.#readOnly ? 'disabled' : ''} />
           <span>${esc(a.label)}</span></label>`).join('')}</div>`;
       const prio = [1, 2, 3, 4, 5].map((p) => `<option value="${p}" ${r.priority === p ? 'selected' : ''}>${p}</option>`).join('');
       return `<div class="mob${m.id === this.#mobId ? ' is-selected' : ''}" data-mob="${m.id}" data-action="${r.action}" data-label="${esc(norm(m.name))}">
@@ -318,10 +321,10 @@ export class MonsterControl {
           <span>ID ${m.id} · Nv ${m.level} · ×${m.count}${m.boss ? ' · <b class="boss">★ chefe</b>' : ''}</span></button>
         ${actionControl}
         <label class="prio" title="1 = mais alta">Prioridade
-          <select data-prio aria-label="Prioridade de ${esc(m.name)}" ${ENGAGES.has(r.action) ? '' : 'disabled'}>${prio}</select></label>
+          <select data-prio aria-label="Prioridade de ${esc(m.name)}" ${!this.#readOnly && ENGAGES.has(r.action) ? '' : 'disabled'}>${prio}</select></label>
         <span class="mob__loot mono" title="Itens marcados para pegar">${this.#lootLabel(m, r)}</span>
       </div>`;
-    }).join('');
+    }).join('') || '<p class="empty-hint">Nenhum monstro registrado no catálogo para este mapa.</p>';
     this.#filterMobs();
   }
 
@@ -372,7 +375,7 @@ export class MonsterControl {
         </div>`
       : '';
     const drops = mob.drops.map((d) => `<li><label class="switch">
-        <input type="checkbox" role="switch" data-item="${d.itemId}" ${r.loot[d.itemId] ? 'checked' : ''} />
+        <input type="checkbox" role="switch" data-item="${d.itemId}" ${r.loot[d.itemId] ? 'checked' : ''} ${this.#readOnly ? 'disabled' : ''} />
         <span class="switch__track" aria-hidden="true"></span>
         <span class="switch__label"><span>${esc(d.name)}</span>
           <span class="chance${d.chance < 1 ? ' is-rare' : ''}"${d.rolls ? ` title="Chance combinada de ${d.rolls} sorteios"` : ''}>${fmtChance(d.chance)}${d.rolls ? ` (${d.rolls}×)` : ''}</span></span></label></li>`).join('');
@@ -388,8 +391,8 @@ export class MonsterControl {
       ${strategy}
       <div class="drops-head">
         <h3>Drops · pegar?</h3>
-        <button type="button" class="link-btn" data-loot="all">Pegar todos</button>
-        <button type="button" class="link-btn" data-loot="none">Nenhum</button>
+        <button type="button" class="link-btn" data-loot="all" ${this.#readOnly ? 'disabled' : ''}>Pegar todos</button>
+        <button type="button" class="link-btn" data-loot="none" ${this.#readOnly ? 'disabled' : ''}>Nenhum</button>
       </div>
       <ul class="drops">${drops}</ul>`;
   }
@@ -417,7 +420,7 @@ export class MonsterControl {
     const dirty = !!map && this.#isDirty(map);
     this.#el.dirty.hidden = !dirty;
     this.#el.dirtyMap.textContent = map ?? '';
-    this.#el.apply.disabled = !map;
+    this.#el.apply.disabled = !map || this.#readOnly;
     this.#el.revert.disabled = !dirty;
     this.#el.apply.closest('.panel').classList.toggle('is-dirty', dirty);
     const rev = map && this.#applied[map]?.revision;

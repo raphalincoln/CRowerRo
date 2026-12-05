@@ -12,6 +12,7 @@
  * - Aba oculta: rAF para; um timer de 1 s drena a fila para não acumular memória.
  */
 import { CoreBridge } from './core/CoreBridge.js';
+import { installLabTransport } from './core/LabTransport.js';
 import { createInitialState, reduce } from './core/store.js';
 import { StatusPanel } from './ui/StatusPanel.js';
 import { CharacterPanel } from './ui/CharacterPanel.js';
@@ -20,14 +21,37 @@ import { MonsterStrategies } from './ui/MonsterStrategies.js';
 import { EventConsole } from './ui/EventConsole.js';
 import { StrategyMatrix } from './ui/StrategyMatrix.js';
 import { NavMap } from './ui/NavMap.js';
-import { Controls } from './ui/Controls.js';
+import { Controls } from './ui/Controls.js?v=sequence';
 import { waitForAccess } from './ui/AccessProfile.js';
+import { mountLabProfiles } from './ui/LabProfiles.js?v=desktop';
+import { mountTestServer } from './ui/TestServer.js';
+import { createSequencePlanner } from './ui/SequencePlanner.js';
 
 const $ = (s) => document.querySelector(s);
 
 async function boot() {
   // Sem host nativo (ou ?mock na URL) → carrega o mock. Em produção este import nunca roda.
   const params = new URLSearchParams(location.search);
+  const useLab = document.querySelector('meta[name="crowerro-host"]')?.content === 'lab' && !params.has('mock');
+  const profileId = params.get('perfil');
+  const testSession = params.get('ensaio');
+  if (useLab) {
+    if (testSession === '') {
+      $('#access-screen').hidden = true;
+      mountTestServer($('#test-server-screen'));
+      return;
+    }
+    if (!profileId && !testSession && !params.has('consulta')) {
+      $('#access-screen').hidden = true;
+      mountLabProfiles($('#lab-profile-screen'));
+      return;
+    }
+    installLabTransport(profileId, testSession);
+    $('#lab-tools').hidden = false;
+    if (testSession) $('#lab-tools .mock-tools__tag').textContent = 'SERVIDOR DE TESTE RUST';
+    $('#lab-refresh').addEventListener('click', () => location.reload());
+    $('#strategy-form').inert = true;
+  }
   const useMock = !window.nativeCore || params.has('mock');
   if (useMock && !params.has('autostart')) await waitForAccess($('#access-form'));
   $('#access-screen').hidden = true;
@@ -45,18 +69,97 @@ async function boot() {
 
   const eventConsole = new EventConsole($('.panel--console'));
   const log = (sev, msg, src) => eventConsole.log(sev, msg, src);
+  const testAttack = $('#test-attack');
+  const testCombat = $('#test-combat-status');
+  const testArena = $('#test-arena');
+  let hitAnimation;
+  function showTestCombat(snapshot, damage) {
+    const combat = snapshot.state.combat;
+    $('#h-map').textContent = snapshot.state.character.map === 'campo_porings'
+      ? 'Campo dos Porings' : 'Campo de teste';
+    const freshHit = damage != null;
+    damage ??= combat.lastDamage;
+    const result = damage == null ? '' : `${damage} de dano · `;
+    testCombat.textContent = combat.hp === 0 ? `${result}${combat.target} derrotado`
+      : `${result}${combat.target} · HP ${combat.hp}/${combat.maxHp}`;
+    testAttack.disabled = combat.hp === 0;
+    const hp = $('#test-target-hp');
+    hp.max = combat.maxHp;
+    hp.value = combat.hp;
+    testArena.toggleAttribute('data-defeated', combat.hp === 0);
+    if (freshHit) {
+      const impact = testArena.querySelector('.test-arena__impact');
+      impact.textContent = `−${damage}`;
+      hitAnimation?.cancel();
+      if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        hitAnimation = impact.animate([
+          { opacity: 0, transform: 'translateY(8px) scale(.9)' },
+          { opacity: 1, transform: 'translateY(0) scale(1.15)', offset: .2 },
+          { opacity: 0, transform: 'translateY(-24px) scale(1)' },
+        ], { duration: 650, easing: 'ease-out' });
+      }
+    }
+  }
+  if (testSession && useLab) {
+    testArena.hidden = false;
+    $('#map-canvas').hidden = true;
+    $('.panel--map .legend').hidden = true;
+    $('#map-stats').hidden = true;
+    testAttack.addEventListener('click', async () => {
+      testAttack.disabled = true;
+      try {
+        const result = await bridge.invoke('test.attack');
+        enqueue({ type: 'snapshot', ts: Date.now(), data: result.snapshot.state });
+        flush();
+        showTestCombat(result.snapshot, result.damage);
+        log('INFO', `Ataque confirmado: ${result.damage} de dano em ${result.target}.`, 'servidor de teste');
+      } catch (error) {
+        testCombat.textContent = error.message;
+        testAttack.disabled = error.code === 'TEST_TARGET_DEFEATED';
+      }
+    });
+  }
+  if (useLab) {
+    const trial = $('#lab-poring');
+    trial.hidden = !!profileId || !!testSession;
+    bridge.on('bridge:status', ({ status }) => { trial.disabled = status !== 'connected'; });
+    trial.addEventListener('click', async () => {
+      trial.disabled = true;
+      try {
+        await bridge.invoke('lab.poringTrial');
+        log('INFO', 'Tentativa de ataque enviada ao laboratório.', 'laboratório');
+      } catch (error) {
+        log('WARN', error.message, 'laboratório');
+      } finally {
+        trial.disabled = bridge.status !== 'connected';
+      }
+    });
+  }
   const status = new StatusPanel($('#status-panel'));
   const character = new CharacterPanel($('#char-panel'));
-  const monsterStrategies = useMock ? new MonsterStrategies($('#monster-strategy-editor')) : null;
-  const monsters = new MonsterControl($('#monster-panel'), bridge, log, monsterStrategies);
+  const isRustTest = useLab && !!testSession;
+  const monsterStrategies = useMock || isRustTest ? new MonsterStrategies($('#monster-strategy-editor')) : null;
+  const monsters = new MonsterControl($('#monster-panel'), bridge, log, monsterStrategies, useLab);
   const strategy = new StrategyMatrix($('#strategy-form'), bridge, log);
   const map = new NavMap($('#map'), $('#map-stats'));
-  const controls = new Controls({ bar: $('#controls'), badge: $('#sys-state'), bridge, enqueue, log });
+  const showPlanner = isRustTest && createSequencePlanner(
+    $('#sequence-planner'), bridge, monsterStrategies, ({ snapshot, hits }) => {
+      enqueue({ type: 'snapshot', ts: Date.now(), data: snapshot.state });
+      flush();
+      showTestCombat(snapshot);
+      log('INFO', `Sequência concluída · ${snapshot.state.character.map} · ${hits} ataque(s).`, 'servidor de teste');
+    },
+  );
+  const controls = new Controls({ bar: $('#controls'), badge: $('#sys-state'), bridge, enqueue, log,
+    planSequence: showPlanner ? () => showPlanner(state.character?.map) : null });
 
   // ---- telemetria da UI
   const tLink = $('#t-link'), tEps = $('#t-eps'), tFps = $('#t-fps'), tSeq = $('#t-seq');
   const setLink = (s) => { tLink.dataset.link = s; tLink.textContent = s === 'connected' ? 'OK' : s === 'down' ? 'FORA' : '…'; };
-  bridge.on('bridge:status', ({ status }) => { setLink(status); controls.setConnected(status === 'connected'); });
+  bridge.on('bridge:status', ({ status }) => {
+    setLink(status);
+    controls.setConnected((!useLab || isRustTest) && status === 'connected');
+  });
 
   // ---- event sourcing: todo evento do core entra na fila do frame
   bridge.on('*', enqueue);
@@ -139,10 +242,12 @@ async function boot() {
     const hello = await bridge.connect();
     bridge.resetSequence(hello.snapshot.seq);
     enqueue({ type: 'snapshot', ts: Date.now(), data: hello.snapshot.state });
+    flush();
+    if (testSession && useLab) showTestCombat(hello.snapshot);
     log('INFO', `Conectado a ${hello.core} · protocolo v${hello.protocol}${useMock ? ' · SIMULADOR' : ''}`, 'bridge');
     monsters.init();
     // ?autostart → dispara a sequência após o handshake (demos / capturas)
-    if (new URLSearchParams(location.search).has('autostart')) {
+    if (!useLab && params.has('autostart')) {
       enqueue({ type: 'ui:command_pending', ts: Date.now(), data: { cmd: 'sequence.start' } });
       bridge.invoke('sequence.start')
         .catch((err) => log('CRITICAL', `autostart falhou: ${err.message}`, 'bridge'))

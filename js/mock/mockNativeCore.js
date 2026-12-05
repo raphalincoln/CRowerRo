@@ -16,9 +16,12 @@ import { validMonsterStrategy } from '../core/monsterStrategy.js';
  * Dados do mundo: data/world.json (gerado por tools/build_world.py a partir do
  * rAthena Renewal). Se o arquivo não existir, cai nos dados de exemplo.
  */
-const worldPromise = fetch(new URL('../../data/world.json', import.meta.url))
-  .then((r) => (r.ok ? r.json() : null))
-  .catch(() => null);
+const embeddedWorld = document.getElementById('embedded-world');
+const worldPromise = embeddedWorld
+  ? Promise.resolve(JSON.parse(embeddedWorld.textContent))
+  : fetch(new URL('../../data/world.json', import.meta.url))
+    .then((r) => (r.ok ? r.json() : null))
+    .catch(() => null);
 
 async function getWorld() {
   const w = await worldPromise;
