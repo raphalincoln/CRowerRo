@@ -15,13 +15,6 @@ export async function mountLabProfiles(screen) {
   let entries = [];
   let polling = false;
   let launching = false;
-  const combatText = {
-    queued: 'Ataque na fila',
-    sent: 'Ataque entregue ao cliente',
-    attacking: 'Ataque iniciado',
-    hit: 'Dano confirmado',
-    blocked: 'Cliente sem alvo alcançável ou indisponível para atacar',
-  };
   screen.hidden = false;
 
   function updateCharacterInput() {
@@ -55,83 +48,9 @@ export async function mountLabProfiles(screen) {
           : state.message ?? 'Conectando ao laboratório…';
         info.textContent = `${profile.name} · ${status}`;
         row.append(info);
-        if (state.state === 'in_map' && target === 'offline') {
-          const combat = state.combat;
-          if (combat) {
-            info.textContent += ` · ${combatText[combat.state]}${combat.damage ? ` (${combat.damage})` : ''}`;
-          }
-          const attack = document.createElement('button');
-          attack.type = 'button';
-          attack.className = 'btn';
-          attack.textContent = 'Atacar monstro próximo';
-          attack.disabled = state.hunting || ['queued', 'sent'].includes(combat?.state);
-          attack.addEventListener('click', async () => {
-            attack.disabled = true;
-            try {
-              await request('offline.attack', { profileId: profile.id });
-              await updateSessions();
-            } catch (error) {
-              feedback.textContent = error.message;
-              attack.disabled = false;
-            }
-          });
-          row.append(attack);
-          const canWalk = Array.isArray(state.position);
-          if (canWalk) {
-            info.textContent += ` · Posição ${state.position.join(', ')}`;
-          } else {
-            info.textContent += ' · Cliente sem suporte à caminhada pela Torre';
-          }
-          const movement = state.movement?.state;
-          const walking = movement === 'queued' || movement === 'walking';
-          if (walking) info.textContent += ' · Caminhando';
-          if (movement === 'moved') info.textContent += ' · Caminhada confirmada';
-          if (movement === 'blocked') info.textContent += ' · O cliente não mudou de posição';
-          const directions = document.createElement('div');
-          directions.className = 'access-actions';
-          for (const [direction, label] of [['up', '↑'], ['down', '↓'], ['left', '←'], ['right', '→']]) {
-            const button = document.createElement('button');
-            button.type = 'button';
-            button.className = 'btn';
-            button.textContent = label;
-            button.setAttribute('aria-label', `Caminhar ${label}`);
-            button.disabled = walking || !canWalk || state.hunting;
-            button.addEventListener('click', async () => {
-              for (const control of directions.children) control.disabled = true;
-              try {
-                await request('offline.walk', { profileId: profile.id, direction });
-                await updateSessions();
-              } catch (error) {
-                feedback.textContent = error.message;
-                for (const control of directions.children) control.disabled = false;
-              }
-            });
-            directions.append(button);
-          }
-          row.append(directions);
-          const hunt = document.createElement('button');
-          hunt.type = 'button';
-          hunt.className = 'btn';
-          hunt.textContent = state.hunting ? 'Parar caça' : 'Iniciar caça';
-          hunt.disabled = !canWalk;
-          hunt.addEventListener('click', async () => {
-            hunt.disabled = true;
-            try {
-              await request('offline.hunt', { profileId: profile.id, enabled: !state.hunting });
-              await updateSessions();
-            } catch (error) {
-              feedback.textContent = error.message;
-              hunt.disabled = false;
-            }
-          });
-          if (state.hunting) info.textContent += ' · Caça ativa';
-          row.append(hunt);
-        }
-        if (state.state === 'in_map' && target === 'lab') {
+        if (target === 'offline' || state.state === 'in_map') {
           const link = document.createElement('a');
-          link.href = `/?perfil=${encodeURIComponent(profile.id)}`;
-          link.target = '_blank';
-          link.rel = 'noopener';
+          link.href = `/?${target === 'offline' ? 'offline' : 'perfil'}=${encodeURIComponent(profile.id)}`;
           link.textContent = 'Abrir Torre';
           row.append(link);
         }
@@ -207,8 +126,12 @@ export async function mountLabProfiles(screen) {
       if (offline) {
         const ticket = Array.from(crypto.getRandomValues(new Uint8Array(32)), byte =>
           byte.toString(16).padStart(2, '0')).join('');
-        await request('offline.launchDesktop', { profileId, ticket });
-        feedback.textContent = 'Abrindo o aplicativo Ragnarok Offline.';
+        const session = await request('offline.status', { profileId });
+        if (!['in_map', 'connecting'].includes(session.state)) {
+          await request('offline.launchDesktop', { profileId, ticket });
+        }
+        location.assign(`/?offline=${encodeURIComponent(profileId)}`);
+        return;
       } else {
         const result = await request('profiles.launch', { profileId });
         feedback.textContent = `Cliente aberto para ${result.character}, slot ${result.slot}. Aguardando entrada no mapa.`;

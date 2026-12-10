@@ -56,6 +56,15 @@ export class EventConsole {
       });
     }
 
+    const filters = [...panel.querySelectorAll('[data-event-filter]')];
+    for (const filter of filters) {
+      filter.addEventListener('click', () => {
+        this.#scroller.dataset.filter = filter.dataset.eventFilter;
+        for (const button of filters) button.setAttribute('aria-pressed', String(button === filter));
+        if (this.#follow) this.#scrollToEnd();
+      });
+    }
+
     this.#followBtn.addEventListener('click', () => this.#setFollow(!this.#follow));
     panel.querySelector('#log-clear').addEventListener('click', () => {
       this.#list.replaceChildren();
@@ -94,6 +103,8 @@ export class EventConsole {
     for (const l of lines) {
       const li = document.createElement('li');
       li.className = `row row--${l.sev}${animate ? ' row--enter' : ''}`;
+      if (['combate', 'derrota'].includes(l.src) || l.src.startsWith('agente.')) li.dataset.category = 'combat';
+      if (['drop', 'coleta'].includes(l.src)) li.dataset.category = 'loot';
       const time = document.createElement('time');
       time.textContent = fmtTime(l.ts);
       const sev = document.createElement('span');
@@ -122,6 +133,7 @@ export class EventConsole {
 
   #setFollow(on) {
     this.#follow = on;
+    this.#followBtn.textContent = on ? 'Seguir' : 'Ver novos eventos';
     this.#followBtn.setAttribute('aria-pressed', String(on));
     if (on) this.#scrollToEnd();
   }

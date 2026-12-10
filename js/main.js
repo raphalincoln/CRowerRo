@@ -16,14 +16,15 @@ import { installLabTransport } from './core/LabTransport.js';
 import { createInitialState, reduce } from './core/store.js';
 import { StatusPanel } from './ui/StatusPanel.js';
 import { CharacterPanel } from './ui/CharacterPanel.js';
-import { MonsterControl } from './ui/MonsterControl.js';
-import { MonsterStrategies } from './ui/MonsterStrategies.js';
-import { EventConsole } from './ui/EventConsole.js';
+import { MonsterControl } from './ui/MonsterControl.js?v=drop-sale';
+import { MonsterStrategies } from './ui/MonsterStrategies.js?v=modal-guide';
+import { EventConsole } from './ui/EventConsole.js?v=tower-overview';
 import { StrategyMatrix } from './ui/StrategyMatrix.js';
 import { NavMap } from './ui/NavMap.js';
 import { Controls } from './ui/Controls.js?v=sequence';
 import { waitForAccess } from './ui/AccessProfile.js';
-import { mountLabProfiles } from './ui/LabProfiles.js?v=desktop';
+import { mountLabProfiles } from './ui/LabProfiles.js?v=action';
+import { mountOfflineActions } from './ui/OfflineActions.js?v=pending-comparison';
 import { mountTestServer } from './ui/TestServer.js';
 import { createSequencePlanner } from './ui/SequencePlanner.js';
 
@@ -36,6 +37,11 @@ async function boot() {
   const profileId = params.get('perfil');
   const testSession = params.get('ensaio');
   if (useLab) {
+    if (params.has('offline')) {
+      $('#access-screen').hidden = true;
+      mountOfflineActions(params.get('offline'));
+      return;
+    }
     if (testSession === '') {
       $('#access-screen').hidden = true;
       mountTestServer($('#test-server-screen'));
@@ -135,7 +141,7 @@ async function boot() {
       }
     });
   }
-  const status = new StatusPanel($('#status-panel'));
+  const status = new StatusPanel($('#char-panel'));
   const character = new CharacterPanel($('#char-panel'));
   const isRustTest = useLab && !!testSession;
   const monsterStrategies = useMock || isRustTest ? new MonsterStrategies($('#monster-strategy-editor')) : null;

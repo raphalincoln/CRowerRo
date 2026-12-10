@@ -3,6 +3,8 @@ export function validMonsterStrategy(strategy) {
     && Array.isArray(strategy.steps) && strategy.steps.length > 0
     && strategy.steps.every((step) => step
       && Number.isSafeInteger(step.repeat) && step.repeat >= 1
-      && (step.type === 'attack' || (step.type === 'skill' && typeof step.skill === 'string'
-        && !!step.skill.trim() && Number.isInteger(step.level) && step.level >= 1 && step.level <= 10)));
+      && (step.type === 'attack' || (step.type === 'skill'
+        && (Number.isInteger(step.slot) && step.slot >= 0 && step.slot <= 8
+          || (step.slot == null && typeof step.skill === 'string' && !!step.skill.trim()
+            && Number.isInteger(step.level) && step.level >= 1 && step.level <= 10)))));
 }

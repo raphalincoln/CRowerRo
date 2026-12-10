@@ -1,16 +1,16 @@
 import { esc, norm } from '../util/format.js';
-import { validMonsterStrategy } from '../core/monsterStrategy.js';
+import { validMonsterStrategy } from '../core/monsterStrategy.js?v=strategy-keys';
 
 /** Ações possíveis por monstro (valor no protocolo → rótulo/ajuda na tela). */
 export const MONSTER_ACTIONS = [
-  { id: 'attack', label: 'Atacar', hint: 'Ataque básico' },
-  { id: 'skill', label: 'Habilidade', hint: 'Usa a habilidade configurada' },
-  { id: 'ignore', label: 'Ignorar', hint: 'Não interage' },
+  { id: 'attack', label: 'Atacar', icon: '⚔︎', hint: 'Ataque básico' },
+  { id: 'skill', label: 'Habilidade', icon: '✦', hint: 'Usa a habilidade configurada' },
+  { id: 'ignore', label: 'Ignorar', icon: '⊘', hint: 'Não interage' },
   { id: 'avoid', label: 'Evitar', hint: 'Mantém distância e se afasta' },
   { id: 'retaliate', label: 'Revidar', hint: 'Só ataca se for atacado' },
 ];
 const MOCK_ACTIONS = [
-  { id: 'strategy', label: 'Usar estratégia', hint: 'Executa a sequência configurada' },
+  { id: 'strategy', label: 'Estratégia', icon: '☷', hint: 'Seleciona uma sequência de ações' },
   { id: 'teleport', label: 'Teleportar', hint: 'Teleporta ao encontrar o monstro' },
 ];
 const ENGAGES = new Set(['attack', 'skill', 'retaliate', 'strategy']);
@@ -34,12 +34,13 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
  *   - "Aplicar regras do mapa" → monsters.apply { map, rules };
  *   - estado efetivo chega por "monsters:applied" (store.monsterRules).
  *
- * rules = { [mobId]: { action, priority (1–5), skill: { name, level } | null, loot: { [itemId]: bool } } }
+ * rules = { [mobId]: { action, priority, skill, loot: { [itemId]: bool }, sell?: { [itemId]: bool } } }
  */
 export class MonsterControl {
   #bridge; #log;
   #strategies;
   #readOnly;
+  #saveLabel;
   #el = {};
   #maps = [];
   #monsters = new Map();   // mapId -> monsters[] (cache de world.mapMonsters)
@@ -48,12 +49,15 @@ export class MonsterControl {
   #lastSlice = null;
   #mapId = null;
   #mobId = null;
+  #favorites = new Set();
+  #favoritesOnly = false;
 
-  constructor(root, bridge, log, strategies = null, readOnly = false) {
+  constructor(root, bridge, log, strategies = null, readOnly = false, saveLabel = 'Aplicar regras do mapa') {
     this.#bridge = bridge;
     this.#log = log;
     this.#strategies = strategies;
     this.#readOnly = readOnly;
+    this.#saveLabel = saveLabel;
     const q = (s) => root.querySelector(s);
     this.#el = {
       mapSearch: q('#map-search'),
@@ -68,7 +72,23 @@ export class MonsterControl {
       apply: q('#mon-apply'),
       revert: q('#mon-revert'),
     };
+    this.#el.table.tabIndex = 0;
+    this.#el.table.setAttribute('role', 'region');
+    this.#el.table.setAttribute('aria-label', 'Monstros do mapa');
+    try {
+      const saved = JSON.parse(localStorage.getItem('sapd.favorite-maps'));
+      if (Array.isArray(saved)) this.#favorites = new Set(saved.filter(id => typeof id === 'string'));
+    } catch {
+      // A lista pode ser usada durante a sessão mesmo sem armazenamento.
+    }
+    this.#el.favorites = document.createElement('button');
+    this.#el.favorites.type = 'button';
+    this.#el.favorites.className = 'btn map-favorites-filter';
+    this.#el.favorites.textContent = '★ Favoritos';
+    this.#el.favorites.setAttribute('aria-pressed', 'false');
+    this.#el.mapSearch.after(this.#el.favorites);
     this.#bind();
+    this.#el.apply.textContent = this.#saveLabel;
     this.#syncFooter();
   }
 
@@ -113,9 +133,30 @@ export class MonsterControl {
     const el = this.#el;
 
     el.mapSearch.addEventListener('input', () => this.#renderMaps());
+    el.favorites.addEventListener('click', () => {
+      this.#favoritesOnly = !this.#favoritesOnly;
+      el.favorites.setAttribute('aria-pressed', String(this.#favoritesOnly));
+      this.#renderMaps();
+    });
     el.mapList.addEventListener('click', (e) => {
+      const star = e.target.closest('[data-favorite-map]');
+      if (star) {
+        const id = star.dataset.favoriteMap;
+        if (this.#favorites.has(id)) this.#favorites.delete(id);
+        else this.#favorites.add(id);
+        try {
+          localStorage.setItem('sapd.favorite-maps', JSON.stringify([...this.#favorites]));
+        } catch {
+          this.#log('WARN', 'Favoritos disponíveis apenas nesta sessão.', 'monstros');
+        }
+        this.#renderMaps();
+        const updatedStar = [...el.mapList.querySelectorAll('[data-favorite-map]')]
+          .find(button => button.dataset.favoriteMap === id);
+        (updatedStar ?? el.favorites).focus();
+        return;
+      }
       const btn = e.target.closest('[data-map]');
-      if (btn) this.#selectMap(btn.dataset.map);
+      if (btn) this.selectMap(btn.dataset.map);
     });
 
     el.mobSearch.addEventListener('input', () => this.#filterMobs());
@@ -123,7 +164,7 @@ export class MonsterControl {
     // tabela: seleção, ação e prioridade (delegação: um listener para todas as linhas)
     el.table.addEventListener('click', (e) => {
       const row = e.target.closest('.mob');
-      if (row && !e.target.closest('.seg, .prio')) this.#selectMob(Number(row.dataset.mob));
+      if (row && !e.target.closest('.mob-actions, .prio')) this.#selectMob(Number(row.dataset.mob));
     });
     el.table.addEventListener('change', (e) => {
       if (this.#readOnly) return;
@@ -162,6 +203,13 @@ export class MonsterControl {
       } else if (e.target.matches('[data-item]')) {
         rule.loot[e.target.dataset.item] = e.target.checked;
         this.#refreshRow(el.table.querySelector(`.mob[data-mob="${this.#mobId}"]`));
+      } else if (e.target.matches('[data-sell-item]')) {
+        const item = e.target.dataset.sellItem;
+        if (e.target.checked) (rule.sell ??= {})[item] = true;
+        else if (rule.sell) {
+          delete rule.sell[item];
+          if (!Object.keys(rule.sell).length) delete rule.sell;
+        }
       }
       this.#changed();
     });
@@ -199,9 +247,10 @@ export class MonsterControl {
 
   // ---------------------------------------------------------------- ações
 
-  async #selectMap(mapId) {
+  async selectMap(mapId) {
     if (mapId === this.#mapId) return;
     this.#mapId = mapId;
+    this.#el.table.scrollTop = 0;
     this.#mobId = null;
     this.#renderMaps();
     this.#el.table.innerHTML = '<p class="empty-hint">Carregando monstros…</p>';
@@ -247,14 +296,14 @@ export class MonsterControl {
     const btn = this.#el.apply;
     btn.disabled = true;
     btn.classList.add('is-busy');
-    btn.textContent = 'Aplicando…';
+    btn.textContent = 'Salvando…';
     try {
       await this.#bridge.invoke('monsters.apply', { map, rules: structuredClone(rules) });
     } catch (err) {
       this.#log('CRITICAL', `monsters.apply rejeitado: ${err.message}`, 'monstros');
     } finally {
       btn.classList.remove('is-busy');
-      btn.textContent = 'Aplicar regras do mapa';
+      btn.textContent = this.#saveLabel;
       this.#syncFooter();
     }
   }
@@ -292,15 +341,19 @@ export class MonsterControl {
 
   #renderMaps() {
     const q = norm(this.#el.mapSearch.value.trim());
-    const items = this.#maps.filter((m) => !q || norm(`${m.name} ${m.id}`).includes(q));
+    const items = this.#maps.filter(m => (!this.#favoritesOnly || this.#favorites.has(m.id))
+      && (!q || norm(`${m.name} ${m.id}`).includes(q)));
     this.#el.mapList.innerHTML = items.length
       ? items.map((m) => {
           const cls = ['map-item', this.#isDirty(m.id) && 'is-dirty', this.#applied[m.id] && 'is-applied'].filter(Boolean).join(' ');
-          return `<li><button type="button" class="${cls}" data-map="${esc(m.id)}" aria-current="${m.id === this.#mapId}">
+          const favorite = this.#favorites.has(m.id);
+          return `<li class="map-list__row"><button type="button" class="${cls}" data-map="${esc(m.id)}" aria-current="${m.id === this.#mapId}">
             <span class="map-item__name">${esc(m.name)}</span>
-          <span class="map-item__meta">${m.name !== m.id ? `${esc(m.id)} · ` : ''}${m.monsterCount} ${m.monsterCount === 1 ? 'monstro' : 'monstros'}</span></button></li>`;
+          <span class="map-item__meta">${m.name !== m.id ? `${esc(m.id)} · ` : ''}${m.monsterCount} ${m.monsterCount === 1 ? 'monstro' : 'monstros'}</span></button>
+          <button type="button" class="btn map-favorite" data-favorite-map="${esc(m.id)}"
+            aria-label="Favoritar ${esc(m.name)}" aria-pressed="${favorite}">${favorite ? '★' : '☆'}</button></li>`;
         }).join('')
-      : '<li class="empty-hint">Nenhum mapa encontrado.</li>';
+      : `<li class="empty-hint">${this.#favoritesOnly ? 'Nenhum favorito corresponde à busca.' : 'Nenhum mapa encontrado.'}</li>`;
   }
 
   #renderTable() {
@@ -312,9 +365,9 @@ export class MonsterControl {
       const actionLabel = `Ação para ${esc(m.name)}`;
       const available = actions.filter((a) => a.id !== 'avoid' && a.id !== 'retaliate' && a.id !== 'teleport'
         && (!this.#strategies || a.id !== 'skill' || r.action === 'skill'));
-      const actionControl = `<div class="seg" role="radiogroup" aria-label="${actionLabel}">${available.map((a) => `<label title="${esc(a.hint)}">
+      const actionControl = `<div class="mob-actions" role="radiogroup" aria-label="${actionLabel}">${available.map((a) => `<label title="${esc(a.hint)}">
           <input type="radio" name="act-${m.id}" value="${a.id}" ${r.action === a.id ? 'checked' : ''} ${this.#readOnly ? 'disabled' : ''} />
-          <span>${esc(a.label)}</span></label>`).join('')}</div>`;
+          <span class="mob-actions__tile"><span class="mob-actions__icon" aria-hidden="true">${a.icon}</span>${esc(a.label)}</span></label>`).join('')}</div>`;
       const prio = [1, 2, 3, 4, 5].map((p) => `<option value="${p}" ${r.priority === p ? 'selected' : ''}>${p}</option>`).join('');
       return `<div class="mob${m.id === this.#mobId ? ' is-selected' : ''}" data-mob="${m.id}" data-action="${r.action}" data-label="${esc(norm(m.name))}">
         <button type="button" class="mob__name"><strong>${esc(m.name)}</strong>
@@ -374,11 +427,15 @@ export class MonsterControl {
               .map((l) => `<option value="${l}" ${r.skill?.level === l ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
         </div>`
       : '';
-    const drops = mob.drops.map((d) => `<li><label class="switch">
-        <input type="checkbox" role="switch" data-item="${d.itemId}" ${r.loot[d.itemId] ? 'checked' : ''} ${this.#readOnly ? 'disabled' : ''} />
+    const drops = mob.drops.map((d) => `<li class="drop-rule"><label class="switch">
+        <input type="checkbox" role="switch" data-item="${d.itemId}" aria-label="Pegar ${esc(d.name)}" ${r.loot[d.itemId] ? 'checked' : ''} ${this.#readOnly ? 'disabled' : ''} />
         <span class="switch__track" aria-hidden="true"></span>
         <span class="switch__label"><span>${esc(d.name)}</span>
-          <span class="chance${d.chance < 1 ? ' is-rare' : ''}"${d.rolls ? ` title="Chance combinada de ${d.rolls} sorteios"` : ''}>${fmtChance(d.chance)}${d.rolls ? ` (${d.rolls}×)` : ''}</span></span></label></li>`).join('');
+          <span class="chance${d.chance < 1 ? ' is-rare' : ''}"${d.rolls ? ` title="Chance combinada de ${d.rolls} sorteios"` : ''}>${fmtChance(d.chance)}${d.rolls ? ` (${d.rolls}×)` : ''}</span></span></label>
+        <label class="drop-rule__sell">
+          <input type="checkbox" data-sell-item="${d.itemId}" aria-label="Vender ${esc(d.name)} no NPC" ${r.sell?.[d.itemId] ? 'checked' : ''} ${this.#readOnly ? 'disabled' : ''} />
+          <span>Vender no NPC</span>
+        </label></li>`).join('');
 
     this.#el.detail.innerHTML = `
       <div class="mob-head">
@@ -402,7 +459,8 @@ export class MonsterControl {
     const choices = strategy && !items.some(({ name }) => name === strategy.name)
       ? [...items, strategy] : items;
     const steps = validMonsterStrategy(strategy) ? strategy.steps.map((step) => `<li>${step.repeat}×
-      ${step.type === 'attack' ? 'Ataque normal' : `${esc(step.skill)} (nível ${step.level})`}</li>`).join('') : '';
+      ${step.type === 'attack' ? 'Ataque normal'
+        : step.slot == null ? `${esc(step.skill)} (nível ${step.level})` : `F${step.slot + 1}`}</li>`).join('') : '';
     return `<div class="mob-strategy">
       <label>Estratégia salva
         <select data-strategy>
@@ -424,6 +482,6 @@ export class MonsterControl {
     this.#el.revert.disabled = !dirty;
     this.#el.apply.closest('.panel').classList.toggle('is-dirty', dirty);
     const rev = map && this.#applied[map]?.revision;
-    this.#el.rev.textContent = map ? `${map} · ${rev ? `rev. ${rev}` : 'sem regras aplicadas'}` : '—';
+    this.#el.rev.textContent = map ? `${map} · ${rev ? `rev. ${rev}` : 'sem regras salvas'}` : '—';
   }
 }

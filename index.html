@@ -4,8 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SAPD · Torre de Controle</title>
-  <link rel="stylesheet" href="css/main.css" />
-  <script type="module" src="js/main.js?v=desktop"></script>
+  <link rel="stylesheet" href="css/main.css?v=pending-comparison" />
+  <script type="module" src="js/main.js?v=pending-comparison"></script>
 </head>
 <body data-state="IDLE">
   <main id="test-server-screen" class="access-screen" hidden>
@@ -137,6 +137,18 @@
       <button class="btn" data-cmd="sequence.stop">■ Parar</button>
       <button class="btn btn--warn" data-cmd="system.reset">↺ Reiniciar</button>
     </div>
+    <div id="settings-pending" role="status" hidden>
+      <button type="button" class="settings-pending" aria-haspopup="dialog" aria-controls="pending-settings-dialog">
+        <strong>Configurações pendentes</strong>
+        <span>Ver mudanças</span>
+      </button>
+    </div>
+    <div class="tower-uptime" id="offline-uptime" hidden>Tempo ativo <strong class="mono">00:00:00</strong></div>
+    <div class="controls" id="offline-controls" hidden>
+      <button class="btn btn--primary" type="button" id="offline-hunt">Iniciar caça</button>
+      <button class="btn" type="button" id="offline-reconnect" hidden>Reconectar ao jogo</button>
+    </div>
+    <a class="btn" id="offline-back" href="/" hidden>Escolher perfil</a>
 
     <div class="telemetry mono" aria-label="Telemetria da interface">
       <span title="Conexão com o núcleo">CONEXÃO <b id="t-link" data-link="connecting">…</b></span>
@@ -158,116 +170,151 @@
   </header>
 
   <main class="layout" hidden>
-    <!-- ================= AGENTE PRINCIPAL ================= -->
-    <section class="panel panel--status glass" id="status-panel" aria-labelledby="h-status">
-      <header class="panel__head">
-        <h2 id="h-status">Agente Principal</h2>
-        <span class="mono muted" id="agent-id">—</span>
-      </header>
-
-      <div class="panel__scroll">
-        <div class="hero">
-          <div class="health">
-            <svg class="health__ring" viewBox="0 0 120 120" aria-hidden="true">
-              <circle class="health__track" cx="60" cy="60" r="50" />
-              <circle class="health__arc" id="health-arc" cx="60" cy="60" r="50" />
-            </svg>
-            <div class="health__center">
-              <span class="health__value mono" id="health-value">—</span>
-              <span class="health__label">SAÚDE</span>
-            </div>
-          </div>
-
-          <dl class="hero__meta">
-            <div><dt>Estado</dt><dd class="mono" id="meta-state">—</dd></div>
-            <div><dt>Tempo ativo</dt><dd class="mono" id="meta-uptime">00:00:00</dd></div>
-            <div><dt>Ações</dt><dd class="mono" id="meta-actions">0</dd></div>
-            <div><dt>Motivo</dt><dd class="mono" id="meta-reason">—</dd></div>
-          </dl>
-        </div>
-
-        <div class="metrics">
-          <div class="metric" data-metric="integrity">
-            <div class="metric__head"><span>Integridade</span><span class="mono metric__value">—</span></div>
-            <div class="bar"><i></i></div>
-          </div>
-          <div class="metric" data-metric="energy">
-            <div class="metric__head"><span>Energia</span><span class="mono metric__value">—</span></div>
-            <div class="bar"><i></i></div>
-          </div>
-          <div class="metric" data-metric="throughput">
-            <div class="metric__head"><span>Vazão</span><span class="mono metric__value">—</span></div>
-            <div class="bar"><i></i></div>
-          </div>
-        </div>
-
-        <div class="spark">
-          <div class="metric__head">
-            <span>Taxa de sucesso · últimas 60 ações</span>
-            <span class="mono" id="spark-value">—</span>
-          </div>
-          <svg class="spark__svg" id="sparkline" viewBox="0 0 240 44" preserveAspectRatio="none" aria-hidden="true">
-            <line class="spark__ref" x1="0" x2="240" y1="22" y2="22" />
-            <path class="spark__area" />
-            <path class="spark__line" />
-            <g class="spark__fails"></g>
-          </svg>
-        </div>
-      </div>
-    </section>
-
     <!-- ================= PERSONAGEM ================= -->
-    <section class="panel panel--char glass" id="char-panel" aria-labelledby="h-char">
+    <section class="panel panel--status glass" id="char-panel" aria-labelledby="h-char">
       <header class="panel__head">
         <h2 id="h-char">Personagem</h2>
+        <span class="mono muted" id="agent-id">—</span>
         <span class="mono muted" id="ch-updated">—</span>
       </header>
 
-      <div class="panel__scroll char">
-        <div class="char__id">
-          <strong class="char__name" id="ch-name">—</strong>
-          <span class="char__sub">
-            <span id="ch-class">—</span>
-            · Base <b class="mono" id="ch-blv">—</b>
-            · Classe <b class="mono" id="ch-jlv">—</b>
-          </span>
-          <span class="char__email mono" id="ch-email" title="E-mail da conta">—</span>
-        </div>
+      <div class="panel__scroll character-overview">
+        <div class="char">
+          <div class="char__id">
+            <strong class="char__name" id="ch-name">—</strong>
+            <span class="char__sub">
+              <span id="ch-class">—</span>
+              · Base <b class="mono" id="ch-blv">—</b>
+              · Classe <b class="mono" id="ch-jlv">—</b>
+            </span>
+            <span class="char__email mono" id="ch-email" title="E-mail da conta">—</span>
+          </div>
 
-        <div class="char__bars">
-          <div class="metric" data-stat="hp">
-            <div class="metric__head"><span>HP</span><span class="mono metric__value">—</span></div>
-            <div class="bar"><i></i></div>
+          <div class="char__bars">
+            <div class="metric" data-stat="hp">
+              <div class="metric__head"><span>HP</span><span class="mono metric__value">—</span></div>
+              <div class="bar"><i></i></div>
+            </div>
+            <div class="metric" data-stat="sp">
+              <div class="metric__head"><span>SP</span><span class="mono metric__value">—</span></div>
+              <div class="bar bar--sp"><i></i></div>
+            </div>
+            <div class="metric" data-stat="baseExp">
+              <div class="metric__head"><span>XP de base</span><span class="mono metric__value">—</span></div>
+              <div class="bar bar--xp"><i></i></div>
+            </div>
+            <div class="metric" data-stat="jobExp">
+              <div class="metric__head"><span>XP de classe</span><span class="mono metric__value">—</span></div>
+              <div class="bar bar--xp"><i></i></div>
+            </div>
+            <div class="metric" data-stat="weight">
+              <div class="metric__head"><span>Peso</span><span class="mono metric__value">—</span></div>
+              <div class="bar"><i></i></div>
+            </div>
           </div>
-          <div class="metric" data-stat="sp">
-            <div class="metric__head"><span>SP</span><span class="mono metric__value">—</span></div>
-            <div class="bar bar--sp"><i></i></div>
+
+          <dl class="char__grid">
+            <div><dt>Mapa</dt><dd class="mono" id="ch-map">—</dd></div>
+            <div><dt>Posição</dt><dd class="mono" id="ch-pos">—</dd></div>
+            <div><dt>Inventário</dt><dd class="mono" id="ch-items">—</dd></div>
+            <div><dt>Zeny</dt><dd class="mono" id="ch-zeny">—</dd></div>
+          </dl>
+        </div>
+        <div class="character-overview__agent">
+          <div class="hero">
+            <div class="health">
+              <svg class="health__ring" viewBox="0 0 120 120" aria-hidden="true">
+                <circle class="health__track" cx="60" cy="60" r="50" />
+                <circle class="health__arc" id="health-arc" cx="60" cy="60" r="50" />
+              </svg>
+              <div class="health__center">
+                <span class="health__value mono" id="health-value">—</span>
+                <span class="health__label">SAÚDE</span>
+              </div>
+            </div>
+
+            <dl class="hero__meta">
+              <div><dt>Estado</dt><dd class="mono" id="meta-state">—</dd></div>
+              <div><dt>Tempo ativo</dt><dd class="mono" id="meta-uptime">00:00:00</dd></div>
+              <div><dt>Ações</dt><dd class="mono" id="meta-actions">0</dd></div>
+              <div><dt>Motivo</dt><dd class="mono" id="meta-reason">—</dd></div>
+            </dl>
           </div>
-          <div class="metric" data-stat="baseExp">
-            <div class="metric__head"><span>XP de base</span><span class="mono metric__value">—</span></div>
-            <div class="bar bar--xp"><i></i></div>
+
+          <div class="metrics">
+            <div class="metric" data-metric="integrity">
+              <div class="metric__head"><span>Integridade</span><span class="mono metric__value">—</span></div>
+              <div class="bar"><i></i></div>
+            </div>
+            <div class="metric" data-metric="energy">
+              <div class="metric__head"><span>Energia</span><span class="mono metric__value">—</span></div>
+              <div class="bar"><i></i></div>
+            </div>
+            <div class="metric" data-metric="throughput">
+              <div class="metric__head"><span>Vazão</span><span class="mono metric__value">—</span></div>
+              <div class="bar"><i></i></div>
+            </div>
           </div>
-          <div class="metric" data-stat="jobExp">
-            <div class="metric__head"><span>XP de classe</span><span class="mono metric__value">—</span></div>
-            <div class="bar bar--xp"><i></i></div>
-          </div>
-          <div class="metric" data-stat="weight">
-            <div class="metric__head"><span>Peso</span><span class="mono metric__value">—</span></div>
-            <div class="bar"><i></i></div>
+
+          <div class="spark">
+            <div class="metric__head">
+              <span>Taxa de sucesso · últimas 60 ações</span>
+              <span class="mono" id="spark-value">—</span>
+            </div>
+            <svg class="spark__svg" id="sparkline" viewBox="0 0 240 44" preserveAspectRatio="none" aria-hidden="true">
+              <line class="spark__ref" x1="0" x2="240" y1="22" y2="22" />
+              <path class="spark__area" />
+              <path class="spark__line" />
+              <g class="spark__fails"></g>
+            </svg>
           </div>
         </div>
-
-        <dl class="char__grid">
-          <div><dt>Mapa</dt><dd class="mono" id="ch-map">—</dd></div>
-          <div><dt>Posição</dt><dd class="mono" id="ch-pos">—</dd></div>
-          <div><dt>Itens</dt><dd class="mono" id="ch-items">—</dd></div>
-          <div><dt>Zeny</dt><dd class="mono" id="ch-zeny">—</dd></div>
-        </dl>
       </div>
     </section>
 
     <!-- ================= MATRIZ DE ESTRATÉGIA ================= -->
+    <!-- ================= FLUXO DE EVENTOS ================= -->
+    <section class="panel panel--console glass" aria-labelledby="h-console">
+      <header class="panel__head">
+        <h2 id="h-console">Fluxo de Eventos</h2>
+        </header>
+      <div class="console-toolbar">
+        <div class="filters" role="group" aria-label="Filtrar eventos">
+          <button type="button" class="chip" data-event-filter="all" aria-pressed="true">Todos</button>
+          <button type="button" class="chip" data-event-filter="combat" aria-pressed="false">Combate</button>
+          <button type="button" class="chip" data-event-filter="loot" aria-pressed="false">Loot</button>
+          <button type="button" class="chip" data-event-filter="alerts" aria-pressed="false">Avisos</button>
+        </div>
+        <div class="filters" role="group" aria-label="Filtrar por severidade">
+          <button type="button" class="chip chip--INFO" data-sev="INFO" aria-pressed="true">INFO <b>0</b></button>
+          <button type="button" class="chip chip--WARN" data-sev="WARN" aria-pressed="true">AVISO <b>0</b></button>
+          <button type="button" class="chip chip--CRITICAL" data-sev="CRITICAL" aria-pressed="true">CRÍTICO <b>0</b></button>
+        </div>
+        <div class="console-actions">
+          <button type="button" class="chip" id="log-follow" aria-pressed="true">Seguir</button>
+          <button type="button" class="chip" id="log-clear">Limpar</button>
+        </div>
+      </div>
+      <div class="console mono" id="console" tabindex="0" aria-label="Eventos da Torre">
+        <ol class="log" id="log-list"></ol>
+      </div>
+    </section>
+    <details class="tower-settings">
+      <summary>Configurações de caça</summary>
+      <div class="tower-settings__content">
     <section class="panel panel--strategy glass" aria-labelledby="h-strategy">
+      <div class="panel__head" id="offline-strategy-heading" hidden>
+        <h2 id="offline-strategy-title">Matriz de Estratégia</h2>
+      </div>
+      <div id="offline-settings" class="strategy__body offline-settings" hidden>
+        <button class="btn" type="button" data-open-setting="hunt-destination">Destino da caça</button>
+        <button class="btn" type="button" data-open-setting="hunt-setting-1">Reconexão</button>
+        <button class="btn" type="button" data-open-setting="hunt-setting-2">Cura por atalho</button>
+        <button class="btn" type="button" data-open-setting="hunt-setting-3">Atalho sem monstros</button>
+        <button class="btn" type="button" data-open-setting="hunt-setting-4">Atalhos periódicos</button>
+        <button class="btn" type="button" data-open-setting="hunt-setting-5">Auto Vendas</button>
+        <button class="btn" type="button" data-open-setting="offline-legacy-strategy">Variação Humana</button>
+      </div>
       <form class="strategy" id="strategy-form" novalidate>
         <header class="panel__head">
           <h2 id="h-strategy">Matriz de Estratégia</h2>
@@ -329,8 +376,16 @@
         </ul>
         <span class="mono muted" id="map-stats">—</span>
       </header>
+      <div id="offline-actions" class="offline-map-actions" hidden>
+        <p class="muted" id="offline-feedback" role="status"></p>
+      </div>
       <div class="map" id="map">
         <canvas id="map-canvas"></canvas>
+        <div id="offline-terrain" hidden>
+          <canvas id="offline-terrain-canvas" width="400" height="400" aria-label="Minimapa de colisão do mapa atual"></canvas>
+          <p class="muted" id="offline-terrain-status" role="status"></p>
+        </div>
+        <p class="mono muted" id="offline-map-position" hidden></p>
         <div class="tooltip glass mono" id="map-tooltip" hidden></div>
         <div class="test-arena" id="test-arena" hidden>
           <div class="test-arena__field">
@@ -394,28 +449,143 @@
       </footer>
     </section>
 
-    <!-- ================= FLUXO DE EVENTOS ================= -->
-    <section class="panel panel--console glass" aria-labelledby="h-console">
-      <header class="panel__head">
-        <h2 id="h-console">Fluxo de Eventos</h2>
-        <div class="filters" role="group" aria-label="Filtrar por severidade">
-          <button type="button" class="chip chip--INFO" data-sev="INFO" aria-pressed="true">INFO <b>0</b></button>
-          <button type="button" class="chip chip--WARN" data-sev="WARN" aria-pressed="true">AVISO <b>0</b></button>
-          <button type="button" class="chip chip--CRITICAL" data-sev="CRITICAL" aria-pressed="true">CRÍTICO <b>0</b></button>
-        </div>
-        <div class="console-actions">
-          <button type="button" class="chip" id="log-follow" aria-pressed="true">Seguir</button>
-          <button type="button" class="chip" id="log-clear">Limpar</button>
-        </div>
-      </header>
-      <div class="console mono" id="console">
-        <ol class="log" id="log-list"></ol>
       </div>
-    </section>
+    </details>
   </main>
-  <dialog id="sequence-planner" class="strategy-editor glass" aria-labelledby="sequence-planner-title">
+  <dialog id="pending-settings-dialog" class="strategy-editor tower-dialog glass" aria-labelledby="pending-settings-title" aria-describedby="pending-settings-description">
+    <header class="tower-dialog__header">
+      <h2 id="pending-settings-title">Configurações pendentes</h2>
+      <p id="pending-settings-description">Reinicie a Torre e o jogo para aplicar os novos valores.</p>
+    </header>
+    <p role="status"></p>
+    <table class="pending-settings-table" hidden>
+      <thead><tr><th scope="col">Configuração</th><th scope="col">Em uso</th><th scope="col">Novo valor</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <form method="dialog" class="access-actions"><button class="btn" autofocus>Fechar</button></form>
+  </dialog>
+  <dialog id="hunt-destination" class="strategy-editor tower-dialog glass" aria-labelledby="hunt-destination-title" aria-describedby="hunt-destination-title-description">
+    <header class="tower-dialog__header"><h2 id="hunt-destination-title">Destino da caça</h2><p id="hunt-destination-title-description">Escolha onde o personagem vai caçar ao clicar em Iniciar caça.</p></header>
+    <p class="modal-note">Mudanças salvas entram em vigor após reiniciar a Torre e o jogo.</p>
+    <form id="offline-destination" class="lab-profile-form">
+      <fieldset class="destination-modes">
+        <legend>Ao iniciar a caça</legend>
+        <label><input type="radio" name="mode" value="current" checked />
+          <span><strong>Caçar no mapa atual</strong><small>Começa onde o personagem estiver</small></span>
+        </label>
+        <label><input type="radio" name="mode" value="travel" />
+          <span><strong>Viajar para um mapa</strong><small>Começa a caçar após chegar</small></span>
+        </label>
+      </fieldset>
+      <div data-destination-fields hidden>
+        <div class="destination-search">
+          <input class="input" type="search" name="search" placeholder="Buscar por código do mapa" aria-label="Buscar mapa de destino" autocomplete="off" />
+          <button class="btn" type="button" data-destination-favorites aria-pressed="false">★ Favoritos</button>
+        </div>
+        <ul class="destination-maps" aria-label="Mapas de destino" tabindex="0"></ul>
+        <p class="muted" data-destination-empty hidden></p>
+        <div class="destination-selection">
+          <span data-destination-selection>Selecione um mapa</span>
+          <button class="btn" type="button" data-edit-map disabled>Editar regras deste mapa</button>
+        </div>
+      </div>
+      <p role="status" class="destination-status"></p>
+      <footer class="access-actions">
+        <button class="btn" type="button" data-close-setting>Fechar</button>
+        <button class="btn btn--primary" type="submit" disabled>Salvar destino</button>
+      </footer>
+    </form>
+  </dialog>
+  <dialog id="hunt-setting-1" class="strategy-editor tower-dialog glass" aria-labelledby="hunt-setting-1-title" aria-describedby="hunt-setting-1-title-description">
+    <header class="tower-dialog__header"><h2 id="hunt-setting-1-title">Reconexão</h2><p id="hunt-setting-1-title-description">Defina o que a Torre faz quando perde contato com o jogo.</p></header>
+    <p class="modal-note">Mudanças salvas entram em vigor após reiniciar a Torre e o jogo.</p>
+    <form id="offline-recovery" class="lab-profile-form">
+            <label><span><input type="checkbox" name="automatic" /> Reconectar automaticamente</span><small class="dialog-help">Tenta recuperar a conexão com o cliente do jogo que já está aberto.</small></label>
+            <label><span><input type="checkbox" name="resume" /> Retomar a caça após reconectar</span><small class="dialog-help">Retoma somente se a caça estava ativa antes da queda.</small></label>
+            <p class="muted" role="status"></p>
+      <div class="access-actions"><button class="btn" type="button" data-close-setting>Fechar</button><button class="btn btn--primary" type="submit" disabled>Salvar reconexão</button></div>
+          </form>
+
+  </dialog>
+  <dialog id="hunt-setting-2" class="strategy-editor tower-dialog glass" aria-labelledby="hunt-setting-2-title" aria-describedby="hunt-setting-2-title-description">
+    <header class="tower-dialog__header"><h2 id="hunt-setting-2-title">Cura por atalho</h2><p id="hunt-setting-2-title-description">Acione uma tecla do jogo quando o HP ficar abaixo do limite escolhido.</p></header>
+    <p class="modal-note">Mudanças salvas entram em vigor após reiniciar a Torre e o jogo.</p>
+    <form id="offline-healing" class="lab-profile-form">
+            <label><span><input type="checkbox" name="enabled" /> Ativar cura automática</span></label>
+            <label>Usar quando o HP estiver abaixo de (%) <input type="number" name="threshold" min="1" max="100" step="1" value="40" required /><small class="dialog-help">Exemplo: com 80%, a cura é acionada quando o HP cai abaixo de 80% do máximo.</small></label>
+            <label>Atalho da poção no jogo
+              <select name="slot"><option value="0">F1</option><option value="1">F2</option><option value="2">F3</option><option value="3">F4</option><option value="4">F5</option><option value="5">F6</option><option value="6">F7</option><option value="7">F8</option><option value="8">F9</option></select>
+            </label>
+            <p class="muted" role="status"></p>
+      <div class="access-actions"><button class="btn" type="button" data-close-setting>Fechar</button><button class="btn btn--primary" type="submit" disabled>Salvar regra de cura</button></div>
+          </form>
+
+  </dialog>
+  <dialog id="hunt-setting-3" class="strategy-editor tower-dialog glass" aria-labelledby="hunt-setting-3-title" aria-describedby="hunt-setting-3-title-description">
+    <header class="tower-dialog__header"><h2 id="hunt-setting-3-title">Atalho sem monstros</h2><p id="hunt-setting-3-title-description">Use um atalho após um período sem monstros nas proximidades.</p></header>
+    <p class="modal-note">Mudanças salvas entram em vigor após reiniciar a Torre e o jogo.</p>
+    <form id="offline-empty-shortcut" class="lab-profile-form">
+            <label><span><input type="checkbox" name="enabled" /> Usar atalho durante a caça se não houver monstros por perto</span></label>
+            <label>Tecla que aciona o teleporte
+              <select name="slot"><option value="0">F1</option><option value="1">F2</option><option value="2">F3</option><option value="3">F4</option><option value="4">F5</option><option value="5">F6</option><option value="6">F7</option><option value="7">F8</option><option value="8">F9</option></select>
+            </label>
+            <label>Tempo sem monstros por perto (segundos)
+              <input type="number" name="delaySeconds" min="0" max="3600" step="1" value="3" required /><small class="dialog-help">A contagem recomeça quando um monstro aparece. Com 0, o atalho pode ser usado na primeira verificação sem monstros.</small></label>
+            <label><span><input type="checkbox" name="confirm" /> Confirmar com Enter se abrir o Teleporte</span><small class="dialog-help">Use quando a habilidade abrir uma confirmação. Para uma Asa de Mosca, deixe desmarcado.</small></label>
+            <p class="muted" role="status"></p>
+      <div class="access-actions"><button class="btn" type="button" data-close-setting>Fechar</button><button class="btn btn--primary" type="submit" disabled>Salvar atalho da caça</button></div>
+          </form>
+
+  </dialog>
+  <dialog id="hunt-setting-4" class="strategy-editor tower-dialog glass" aria-labelledby="hunt-setting-4-title" aria-describedby="hunt-setting-4-title-description">
+    <header class="tower-dialog__header"><h2 id="hunt-setting-4-title">Atalhos periódicos</h2><p id="hunt-setting-4-title-description">Configure teclas que se repetem durante a caçada. Cada atalho tem seu próprio intervalo.</p></header>
+    <p class="modal-note">Mudanças salvas entram em vigor após reiniciar a Torre e o jogo.</p>
+    <form id="offline-periodic" class="lab-profile-form">
+            <p class="modal-note">Use milissegundos (ms). 1.000 ms equivalem a 1 segundo.</p>
+            <div data-periodic-list></div>
+            <button class="btn" type="button" data-add-periodic disabled>Adicionar atalho</button>
+            <p class="muted" role="status"></p>
+      <div class="access-actions"><button class="btn" type="button" data-close-setting>Fechar</button><button class="btn btn--primary" type="submit" disabled>Salvar atalhos</button></div>
+          </form>
+
+  </dialog>
+  <dialog id="hunt-setting-5" class="strategy-editor tower-dialog glass" aria-labelledby="hunt-setting-5-title" aria-describedby="hunt-setting-5-title-description">
+    <header class="tower-dialog__header"><h2 id="hunt-setting-5-title">Auto Vendas</h2><p id="hunt-setting-5-title-description">Leve o personagem à Florista Mel quando o peso alcançar o limite e volte ao mapa de caça após vender.</p></header>
+    <p class="modal-note">Mudanças salvas entram em vigor após reiniciar a Torre e o jogo.</p>
+    <form id="offline-auto-sale" class="lab-profile-form">
+      <label><span><input type="checkbox" name="enabled" /> Ativar venda automática durante a caça</span></label>
+      <label>Ir à Florista Mel quando o peso atingir (%)
+        <input name="threshold" type="number" min="1" max="100" value="80" required /><small class="dialog-help">O limite se refere à capacidade máxima de carga do personagem.</small></label>
+      <label>Atalho da Asa de Borboleta
+        <select name="slot"><option value="0">F1</option><option value="1">F2</option><option value="2" selected>F3</option><option value="3">F4</option><option value="4">F5</option><option value="5">F6</option><option value="6">F7</option><option value="7">F8</option><option value="8">F9</option></select>
+      </label>
+      <p class="modal-note">A Torre vende somente os itens marcados como “Vender no NPC” no mapa de caça. A Asa de Borboleta precisa levar a Prontera.</p>
+      <p class="muted" role="status"></p>
+      <div class="access-actions"><button class="btn" type="button" data-close-setting>Fechar</button><button class="btn btn--primary" type="submit" disabled>Salvar Auto Vendas</button></div>
+    </form>
+    <details class="dialog-manual">
+      <summary>Ações manuais</summary>
+      <p class="dialog-help">Os botões abaixo enviam comandos ao jogo na hora.</p>
+    <form id="offline-town" class="lab-profile-form">
+            <label>Código do mapa de destino
+              <input name="map" type="text" value="prontera" maxlength="32" required /><small class="dialog-help">Para ir à Florista Mel, use o código prontera.</small></label>
+            <label>Atalho da Asa de Borboleta
+              <select name="slot"><option value="0">F1</option><option value="1">F2</option><option value="2" selected>F3</option><option value="3">F4</option><option value="4">F5</option><option value="5">F6</option><option value="6">F7</option><option value="7">F8</option><option value="8">F9</option></select>
+            </label>
+            <button class="btn" type="submit" disabled>Ir à Florista Mel</button>
+            <button class="btn" id="offline-return-hunt" type="button" disabled>Voltar a gef_fild09</button>
+            <p class="muted" role="status"></p>
+          </form>
+    </details>
+
+  </dialog>
+  <dialog id="offline-legacy-strategy" class="strategy-editor tower-dialog glass" aria-labelledby="offline-legacy-strategy-title" aria-describedby="offline-legacy-strategy-title-description">
+    <header class="tower-dialog__header"><h2 id="offline-legacy-strategy-title">Variação Humana</h2><p id="offline-legacy-strategy-title-description">Ajusta a variação do intervalo entre ações no simulador.</p></header>
+    <button class="btn" type="button" data-close-setting>Fechar</button>
+  </dialog>
+  <dialog id="sequence-planner" class="strategy-editor tower-dialog glass" aria-labelledby="sequence-planner-title" aria-describedby="sequence-planner-title-description">
     <form class="lab-profile-form">
-      <h2 id="sequence-planner-title">Iniciar sequência</h2>
+      <header class="tower-dialog__header"><h2 id="sequence-planner-title">Iniciar sequência</h2><p id="sequence-planner-title-description">Escolha o mapa e a ação que deve ser executada ao chegar.</p></header>
       <label>Mapa de destino <select name="map" required></select></label>
       <p data-map-target class="muted"></p>
       <label>Ação ao chegar <select name="action"></select></label>
@@ -429,11 +599,12 @@
     </form>
   </dialog>
 
-  <dialog id="monster-strategy-editor" class="strategy-editor glass" aria-labelledby="monster-strategy-title">
+  <dialog id="monster-strategy-editor" class="strategy-editor tower-dialog glass" aria-labelledby="monster-strategy-title" aria-describedby="monster-strategy-title-description">
     <form>
-      <h2 id="monster-strategy-title">Nova estratégia</h2>
+      <header class="tower-dialog__header"><h2 id="monster-strategy-title">Nova estratégia</h2><p id="monster-strategy-title-description">Monte uma sequência de ataques normais e habilidades na ordem em que devem acontecer.</p></header>
       <label>Nome da estratégia
-        <input id="monster-strategy-name" required maxlength="60" placeholder="Ex.: GolpeFulminante" />
+        <input id="monster-strategy-name" required maxlength="60" placeholder="Ex.: Golpe Fulminante" />
+        <small class="dialog-help">Este nome aparece na lista de estratégias ao configurar um monstro.</small>
       </label>
       <ol></ol>
       <button class="btn" type="button" data-add-step>Adicionar etapa</button>

@@ -34,6 +34,10 @@ Nas sessões do Ragnarok Offline, **Atacar monstro próximo** envia a ação à 
 
 **Iniciar caça** mantém o ataque contínuo do cliente no alvo atual enquanto ele estiver vivo. Quando o alvo some, o cliente procura outro nas proximidades. Sem alvo alcançável, percorre trechos curtos do mapa e verifica novamente. **Parar caça** encerra a busca e o envio de novas ações. Um ataque contínuo já aceito pelo jogo pode terminar o combate atual.
 
+Durante a caça, a extensão usa a coleta automática do Ragnarok Offline. Ao parar a caça, ela desliga a coleta automática. O **Fluxo de Eventos** mostra separadamente os drops informados pelo servidor e as entradas de itens confirmadas pelo cliente.
+
+Se a Torre perder contato com o jogo, a tela de ação pode reconectar automaticamente quando o mesmo cliente voltar a informar sua posição. As opções **Reconectar automaticamente** e **Retomar a caça após reconectar** são salvas por perfil. A caça só é retomada se estava ativa antes da interrupção. Durante a perda da conexão, **Cancelar retomada da caça** registra a interrupção para esse perfil. **Reconectar ao jogo** também pode ser usado manualmente e mantém a caça desligada.
+
 Abra `http://127.0.0.1:5174/?consulta` para consultar o registro salvo da conta de teste sem abrir o cliente. **Atualizar consulta** carrega um novo snapshot. Os controles de sequência e a aplicação de regras ficam desabilitados nesse modo.
 
 O Controle de Monstros lista os mapas da configuração do laboratório consultada na inicialização do Core. A contagem vem do catálogo estático. Um mapa com zero indica ausência de monstros nesse catálogo.

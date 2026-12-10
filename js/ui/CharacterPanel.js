@@ -55,17 +55,21 @@ export class CharacterPanel {
       : c.source === 'lab-saved' ? `Slot ${c.slot} · Dados salvos` : c.email ?? '—';
     el.map.textContent = c.map ?? '—';
     el.pos.textContent = c.x != null ? `${c.x}, ${c.y}` : '—';
-    el.items.textContent = c.items != null ? `${c.items}/${c.itemsMax ?? '—'}` : '—';
+    el.items.textContent = c.source === 'offline' && c.items != null
+      ? `${nf.format(c.items)} ${c.items === 1 ? 'espaço ocupado' : 'espaços ocupados'}`
+      : c.items != null ? `${c.items}/${c.itemsMax ?? '—'}` : '—';
     el.zeny.textContent = c.zeny != null ? `${nf.format(c.zeny)} z` : '—';
     el.updated.textContent = c.ts ? fmtTime(c.ts) : '—';
 
     const hpPct = pct(c.hp, c.hpMax);
-    this.#set('hp', hpPct, `${nf.format(c.hp ?? 0)} / ${nf.format(c.hpMax ?? 0)}`, healthColor(hpPct));
-    this.#set('sp', pct(c.sp, c.spMax), `${nf.format(c.sp ?? 0)} / ${nf.format(c.spMax ?? 0)}`);
-    this.#set('baseExp', (c.baseExp ?? 0) * 100, c.baseExp == null && c.source === 'lab-saved' ? '—' : `${((c.baseExp ?? 0) * 100).toFixed(2)}%`);
-    this.#set('jobExp', (c.jobExp ?? 0) * 100, c.jobExp == null && c.source === 'lab-saved' ? '—' : `${((c.jobExp ?? 0) * 100).toFixed(2)}%`);
+    const offline = c.source === 'offline';
+    const saved = offline || c.source === 'lab-saved';
+    this.#set('hp', hpPct, c.hp == null && offline ? '—' : `${nf.format(c.hp ?? 0)} / ${nf.format(c.hpMax ?? 0)}`, healthColor(hpPct));
+    this.#set('sp', pct(c.sp, c.spMax), c.sp == null && offline ? '—' : `${nf.format(c.sp ?? 0)} / ${nf.format(c.spMax ?? 0)}`);
+    this.#set('baseExp', (c.baseExp ?? 0) * 100, c.baseExp == null && saved ? '—' : `${((c.baseExp ?? 0) * 100).toFixed(2)}%`);
+    this.#set('jobExp', (c.jobExp ?? 0) * 100, c.jobExp == null && saved ? '—' : `${((c.jobExp ?? 0) * 100).toFixed(2)}%`);
     const wPct = pct(c.weight, c.weightMax);
-    this.#set('weight', wPct, c.weight == null && c.source === 'lab-saved' ? '—' :
+    this.#set('weight', wPct, c.weight == null && saved ? '—' :
       `${nf.format(c.weight ?? 0)} / ${nf.format(c.weightMax ?? 0)} (${Math.round(wPct)}%)`, weightColor(wPct));
   }
 

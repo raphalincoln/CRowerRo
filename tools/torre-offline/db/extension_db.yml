@@ -1,0 +1,7 @@
+Header:
+  Type: EXTENSION_DB
+  Version: 1
+
+Body:
+  - Id: pc_drop_item_event
+    Enabled: true

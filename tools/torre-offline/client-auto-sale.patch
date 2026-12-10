@@ -1,0 +1,157 @@
+--- /dev/null
++++ b/src/Engine/MapEngine/AutoSale.js
+@@ -0,0 +1,70 @@
++import Network from 'Network/NetworkManager.js';
++import PACKET from 'Network/PacketStructure.js';
++import Inventory from 'UI/Components/Inventory/Inventory.js';
++
++let pending;
++
++function canSell(item) {
++    return item && !item.WearState && !item.PlaceETCTab
++        && Number.isSafeInteger(item.ITID) && (item.count ?? 1) > 0;
++}
++
++export function eligibleItems() {
++    return [...new Set(Inventory.list.filter(canSell).map(item => item.ITID))];
++}
++
++function finish(result) {
++    if (!pending) return;
++    const { timer, resolve } = pending;
++    pending = null;
++    clearTimeout(timer);
++    resolve(result);
++}
++
++export function startSale(npc, ids) {
++    if (pending) return Promise.resolve({ ok: false, reason: 'busy' });
++    return new Promise(resolve => {
++        pending = { npc, ids: new Set(ids), stage: 'menu', resolve,
++            timer: setTimeout(() => finish({ ok: false, reason: 'timeout' }), 8000) };
++        const packet = new PACKET.CZ.CONTACTNPC();
++        packet.NAID = npc;
++        packet.type = 1;
++        Network.sendPacket(packet);
++    });
++}
++
++export function selectSale(npc) {
++    if (pending?.npc !== npc || pending.stage !== 'menu') return false;
++    pending.stage = 'list';
++    const packet = new PACKET.CZ.ACK_SELECT_DEALTYPE();
++    packet.NAID = npc;
++    packet.type = 1;
++    Network.sendPacket(packet);
++    return true;
++}
++
++export function submitSale(items) {
++    if (pending?.stage !== 'list') return false;
++    const packet = new PACKET.CZ.PC_SELL_ITEMLIST();
++    for (const { index, price, overchargeprice } of items) {
++        const item = Inventory.getItemByIndex(index);
++        if (canSell(item) && pending.ids.has(item.ITID) && (overchargeprice > 0 || price > 0)) {
++            packet.itemList.push({ index, count: item.count ?? 1 });
++        }
++    }
++    if (!packet.itemList.length) {
++        // An empty list closes the native sell conversation.
++        Network.sendPacket(packet);
++        finish({ ok: false, reason: 'empty' });
++        return true;
++    }
++    pending.stage = 'result';
++    pending.count = packet.itemList.reduce((sum, item) => sum + item.count, 0);
++    Network.sendPacket(packet);
++    return true;
++}
++
++export function confirmSale(result) {
++    if (pending?.stage !== 'result') return;
++    finish(result === 0 ? { ok: true, count: pending.count } : { ok: false, reason: 'rejected' });
++}
+--- a/src/Engine/MapEngine/NPC.js
++++ b/src/Engine/MapEngine/NPC.js
+@@ -1,3 +1,4 @@
++import { selectSale } from './AutoSale.js';
+ /**
+  * Engine/MapEngine/NPC.js
+  *
+@@ -163,6 +164,7 @@
+  * @param {object} pkt - PACKET.ZC.SELECT_DEALTYPE
+  */
+ function onDealSelection(pkt) {
++	if (selectSale(pkt.NAID)) return;
+ 	const WinDeal = WinPopup.clone('WinDeal');
+ 	const NAID = pkt.NAID;
+ 
+--- a/src/Engine/MapEngine/Store.js
++++ b/src/Engine/MapEngine/Store.js
+@@ -12,6 +12,7 @@
+  * Load dependencies
+  */
+ import DB from 'DB/DBManager.js';
++import { submitSale, confirmSale } from './AutoSale.js';
+ import { canOpenSearchStore, onSearchStoreOpened } from './StoreSearch.js';
+ import Session from 'Engine/SessionStorage.js';
+ import Network from 'Network/NetworkManager.js';
+@@ -308,6 +309,7 @@
+  * @param {object} pkt - PACKET.ZC.PC_SELL_ITEMLIST
+  */
+ function onSellList(pkt) {
++	if (submitSale(pkt.itemList)) return;
+ 	NpcStore.append();
+ 	NpcStore.setType(NpcStore.Type.SELL);
+ 	NpcStore.setList(pkt.itemList);
+@@ -332,6 +334,7 @@
+  * @param {object} pkt - PACKET_ZC.PC.SELL_RESULT
+  */
+ function onSellResult(pkt) {
++	confirmSale(pkt.result);
+ 	NpcStore.setClosePacketSent(true);
+ 	NpcStore.remove();
+ 
+--- a/src/Plugins/Ragnarok/ExtensionBridge.mjs
++++ b/src/Plugins/Ragnarok/ExtensionBridge.mjs
+@@ -14,6 +14,7 @@
+ import { startPresence } from './DiscordPresence.mjs';
+ import ExitHooks from 'UI/ExitHooks.js';
+ import Session from 'Engine/SessionStorage.js';
++import { eligibleItems, startSale } from 'Engine/MapEngine/AutoSale.js';
+ import Camera from 'Renderer/Camera.js';
+ import Renderer from 'Renderer/Renderer.js';
+ import MapRenderer from 'Renderer/MapRenderer.js';
+@@ -532,6 +533,17 @@
+             move.dest[1] = Math.floor(next / width);
+             Network.sendPacket(move);
+             return true;
++        },
++        eligibleSaleItems: eligibleItems,
++        sellAt(x, y, ids) {
++            const player = Session.Entity;
++            if (!player || !inputState().canMove) return { ok: false, reason: 'blocked' };
++            const near = Math.max(Math.abs(player.position[0] - x), Math.abs(player.position[1] - y)) <= 2;
++            const npcs = EntityManager.getEntitiesSortedByDistance(player, [
++                player.constructor.TYPE_NPC, player.constructor.TYPE_NPC2,
++            ]).filter(npc => Math.round(npc.position[0]) === x && Math.round(npc.position[1]) === y);
++            if (!near || npcs.length !== 1) return { ok: false, reason: 'npc' };
++            return startSale(npcs[0].GID, ids);
+         },
+         talkAt(x, y) {
+             const player = Session.Entity;
+--- a/src/Plugins/Ragnarok/ExtensionRuntime.mjs
++++ b/src/Plugins/Ragnarok/ExtensionRuntime.mjs
+@@ -167,6 +167,12 @@
+                     if (disposed || ![x, y, range].every(Number.isSafeInteger)) return false;
+                     return bridge.navigateTo?.(x, y, range) === true;
+                 },
++                eligibleSaleItems: () => freeze(copy(bridge.eligibleSaleItems?.() ?? [])),
++                sellAt(x, y, ids) {
++                    if (disposed || ![x, y].every(Number.isSafeInteger) || !Array.isArray(ids)
++                        || !ids.length || !ids.every(id => Number.isSafeInteger(id) && id > 0)) return null;
++                    return bridge.sellAt?.(x, y, ids) ?? null;
++                },
+                 talkAt(x, y) {
+                     if (disposed || ![x, y].every(Number.isSafeInteger)) return false;
+                     return bridge.talkAt?.(x, y) === true;

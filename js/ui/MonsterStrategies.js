@@ -1,4 +1,4 @@
-import { validMonsterStrategy } from '../core/monsterStrategy.js';
+import { validMonsterStrategy } from '../core/monsterStrategy.js?v=strategy-keys';
 
 const KEY = 'sapd.monster-strategies';
 
@@ -9,14 +9,18 @@ export class MonsterStrategies {
   #name;
   #status;
   #onSave;
+  #persist;
+  #saving = false;
   #items = [];
+  #stepId = 0;
 
-  constructor(dialog) {
+  constructor(dialog, persist = items => localStorage.setItem(KEY, JSON.stringify(items))) {
     this.#dialog = dialog;
     this.#form = dialog.querySelector('form');
     this.#steps = dialog.querySelector('ol');
     this.#name = dialog.querySelector('#monster-strategy-name');
     this.#status = dialog.querySelector('[role="status"]');
+    this.#persist = persist;
     try {
       const data = JSON.parse(localStorage.getItem(KEY));
       if (Array.isArray(data)) this.#items = data.filter(validMonsterStrategy);
@@ -34,6 +38,10 @@ export class MonsterStrategies {
 
   get items() { return this.#items; }
 
+  load(items) {
+    if (items.length) this.#items = items.filter(validMonsterStrategy);
+  }
+
   open(onSave) {
     this.#onSave = onSave;
     this.#form.reset();
@@ -46,19 +54,25 @@ export class MonsterStrategies {
 
   #addStep() {
     const step = document.createElement('li');
+    const shortcutGroup = `monster-strategy-slot-${++this.#stepId}`;
     step.innerHTML = `
       <label>Ação <select data-type><option value="skill">Usar habilidade</option><option value="attack">Ataque normal</option></select></label>
-      <div class="strategy-step__skill">
-        <label>Habilidade <input data-skill required maxlength="60" placeholder="Ex.: Golpe Fulminante" /></label>
-        <label>Nível <input data-level type="number" min="1" max="10" value="1" required /></label>
-      </div>
-      <label>Repetições <input data-repeat type="number" min="1" max="9007199254740991" value="1" required /></label>
+      <fieldset class="strategy-step__skill">
+        <legend>Atalho da habilidade no jogo</legend>
+        <div class="strategy-step__keys">
+          ${Array.from({ length: 9 }, (_, slot) => `<label class="btn">
+            <input type="radio" name="${shortcutGroup}" data-slot value="${slot}" ${slot === 0 ? 'checked' : ''} />
+            <span>F${slot + 1}</span>
+          </label>`).join('')}
+        </div>
+      </fieldset>
+      <label>Repetições <input data-repeat type="number" min="1" max="9007199254740991" value="1" required /><small class="dialog-help">Quantas vezes esta etapa é executada antes da próxima.</small></label>
       <button class="link-btn" type="button" data-remove-step>Remover etapa</button>`;
     const type = step.querySelector('[data-type]');
     const skill = step.querySelector('.strategy-step__skill');
     type.addEventListener('change', () => {
       skill.hidden = type.value !== 'skill';
-      for (const input of skill.querySelectorAll('input')) input.disabled = skill.hidden;
+      skill.disabled = skill.hidden;
     });
     step.querySelector('[data-remove-step]').addEventListener('click', () => {
       step.remove();
@@ -74,14 +88,15 @@ export class MonsterStrategies {
     }
   }
 
-  #save() {
+  async #save() {
+    if (this.#saving) return;
     const name = this.#name.value.trim();
     const steps = Array.from(this.#steps.children, (step) => {
       const value = (field) => step.querySelector(`[data-${field}]`).value;
       const type = value('type');
       const repeat = Number(value('repeat'));
       return type === 'attack' ? { type, repeat }
-        : { type, repeat, skill: value('skill').trim(), level: Number(value('level')) };
+        : { type, repeat, slot: Number(step.querySelector('[data-slot]:checked').value) };
     });
     const strategy = { name, steps };
     if (!validMonsterStrategy(strategy)) {
@@ -94,11 +109,17 @@ export class MonsterStrategies {
       return;
     }
     const next = [...this.#items, strategy];
+    this.#saving = true;
+    const submit = this.#form.querySelector('[type="submit"]');
+    submit.disabled = true;
     try {
-      localStorage.setItem(KEY, JSON.stringify(next));
-    } catch {
-      this.#status.textContent = 'Não foi possível salvar a estratégia neste navegador.';
+      await this.#persist(next);
+    } catch (error) {
+      this.#status.textContent = error.message || 'Não foi possível salvar a estratégia.';
       return;
+    } finally {
+      this.#saving = false;
+      submit.disabled = false;
     }
     this.#items = next;
     this.#dialog.close();

@@ -6,10 +6,10 @@ mod test_server;
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Request, State},
+    extract::{DefaultBodyLimit, Path, Request, State},
     http::{StatusCode, header},
     middleware::{self, Next},
-    response::{Html, Response},
+    response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
 use lab::Lab;
@@ -38,6 +38,7 @@ struct App {
     test_server: TestServer,
     world: Value,
     maps: Option<BTreeSet<String>>,
+    portals: maps::Portals,
 }
 
 #[derive(Deserialize)]
@@ -62,22 +63,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("CRowerRo/perfis"))
         })
         .ok_or("Pasta local de perfis indisponível")?;
+    let server = lab_path.join("server");
+    let maps = maps::configured_maps(&server).ok();
+    let portals = maps.as_ref().and_then(|maps| maps::Portals::load(&server, maps).ok()).unwrap_or_default();
     let app = Arc::new(App {
         lab: Lab::new(
             lab_path.join("mariadb-11.4.14-winx64/bin/mariadb.exe"),
             lab_path.join("crowerro-readonly.cnf"),
         ),
+        offline: offline::Offline::new(profiles_path.join("conexoes-offline")),
         profiles: Profiles::new(profiles_path, lab_path.join("client-goro")),
-        offline: offline::Offline::default(),
         test_server: TestServer::default(),
         world: serde_json::from_str(CATALOG)?,
-        maps: maps::configured_maps(&lab_path.join("server")).ok(),
+        maps,
+        portals,
     });
 
     let router = Router::new()
         .route("/", get(index))
         .route("/core/command", post(command))
         .route("/core/offline", post(offline::game))
+        .route("/core/terrain/{map}", get(terrain))
         .nest_service("/css", ServeDir::new(root.join("css")))
         .nest_service("/js", ServeDir::new(root.join("js")))
         .nest_service("/data", ServeDir::new(root.join("data")))
@@ -88,6 +94,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Torre de Controle · laboratório local · http://{ADDRESS}/");
     axum::serve(listener, router).await?;
     Ok(())
+}
+
+async fn terrain(Path(map): Path<String>) -> Response {
+    if map.is_empty() || map.len() > 32
+        || !map.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_@-".contains(&byte))
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let fetch = async {
+        let socket = tokio::net::TcpStream::connect("127.0.0.1:13338").await.ok()?;
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(
+            hyper_util::rt::TokioIo::new(socket),
+        ).await.ok()?;
+        tokio::spawn(connection);
+        let request = Request::builder().uri(format!("/data/{map}.gat"))
+            .header(header::HOST, "127.0.0.1:13338")
+            .body(axum::body::Body::empty()).ok()?;
+        let reply = sender.send_request(request).await.ok()?;
+        if reply.status() != StatusCode::OK {
+            return None;
+        }
+        let body = axum::body::to_bytes(axum::body::Body::new(reply.into_body()), 24_000_014).await.ok()?;
+        body.starts_with(b"GRAT").then_some(body)
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(8), fetch).await {
+        Ok(Some(body)) => ([(header::CONTENT_TYPE, "application/octet-stream")], body).into_response(),
+        _ => StatusCode::BAD_GATEWAY.into_response(),
+    }
 }
 
 async fn index() -> Html<String> {
@@ -147,9 +181,82 @@ async fn dispatch(app: &App, message: Command) -> Result<Value, (&'static str, &
             app.profiles.read(required_profile(profile_id)?)?,
         ),
         "offline.status" => app.offline.status(required_profile(profile_id)?),
+        "offline.pendingSettings" => {
+            let id = required_profile(profile_id)?;
+            app.profiles.read(id)?;
+            app.offline.pending_settings(id)
+        }
+        "offline.periodicShortcuts" => {
+            let id = required_profile(profile_id)?;
+            app.profiles.read(id)?;
+            app.offline.periodic_shortcuts(id, message.args.get("rules"))
+        }
+        "offline.autoSale" => {
+            let id = required_profile(profile_id)?;
+            app.profiles.read(id)?;
+            app.offline.auto_sale(id, message.args.get("rule"))
+        }
+        "offline.strategies" => {
+            let id = required_profile(profile_id)?;
+            app.profiles.read(id)?;
+            app.offline.strategies(id, message.args.get("rules"))
+        }
+        "offline.returnToHuntMap" => app.offline.return_to_hunting_map(required_profile(profile_id)?),
+        "offline.goToTown" => {
+            let slot = message.args["slot"].as_u64().filter(|slot| *slot < 9)
+                .ok_or(("INVALID_ARGUMENT", "Selecione um atalho de F1 a F9."))?;
+            let map = message.args["map"].as_str()
+                .filter(|map| app.maps.as_ref().is_some_and(|maps| maps.contains(*map)))
+                .ok_or(("INVALID_ARGUMENT", "Informe o código da cidade no catálogo de mapas."))?;
+            app.offline.go_to_town(required_profile(profile_id)?, slot, map)
+        }
+        "offline.mapRules" => {
+            let id = required_profile(profile_id)?;
+            app.profiles.read(id)?;
+            let change = if let Some(rules) = message.args.get("rules") {
+                let map = message.args["map"].as_str()
+                    .filter(|map| app.maps.as_ref().is_some_and(|maps| maps.contains(*map)))
+                    .ok_or(("INVALID_ARGUMENT", "Selecione um mapa do catálogo."))?;
+                Some((map, rules))
+            } else {
+                None
+            };
+            app.offline.map_rules(id, change)
+        }
+        "offline.healing" => {
+            let id = required_profile(profile_id)?;
+            app.profiles.read(id)?;
+            app.offline.healing(id, message.args.get("rule"))
+        }
+        "offline.emptyShortcut" => {
+            let id = required_profile(profile_id)?;
+            app.profiles.read(id)?;
+            app.offline.empty_shortcut(id, message.args.get("rule"))
+        }
+        "offline.reconnect" => {
+            let id = required_profile(profile_id)?;
+            app.profiles.read(id)?;
+            app.offline.reconnect(id)
+        }
+        "offline.recovery" => {
+            let id = required_profile(profile_id)?;
+            app.profiles.read(id)?;
+            app.offline.recovery(id, message.args.get("rule"))
+        }
+        "offline.events" => app.offline.events(required_profile(profile_id)?, message.args["after"].as_u64().unwrap_or(0)),
         "offline.attack" => app.offline.attack(required_profile(profile_id)?),
+        "offline.walkTo" => app.offline.walk_to(required_profile(profile_id)?, &message.args),
         "offline.walk" => app.offline.walk(required_profile(profile_id)?, &message.args["direction"]),
-        "offline.hunt" => app.offline.hunt(required_profile(profile_id)?, &message.args["enabled"]),
+        "offline.huntDestination" => {
+            let id = required_profile(profile_id)?;
+            app.profiles.read(id)?;
+            let destination = message.args.get("map");
+            if destination.is_some_and(|map| !map.is_null() && !map.as_str().is_some_and(|name| app.maps.as_ref().is_some_and(|maps| maps.contains(name)))) {
+                return Err(("INVALID_ARGUMENT", "Selecione um mapa do laboratorio."));
+            }
+            app.offline.hunt_destination(id, destination)
+        }
+        "offline.hunt" => app.offline.hunt(required_profile(profile_id)?, &message.args["enabled"], &app.portals),
         "profiles.list" => app.profiles.list(),
         "profiles.create" => {
             let profile: Profile = serde_json::from_value(message.args)
