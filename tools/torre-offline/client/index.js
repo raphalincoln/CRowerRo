@@ -304,12 +304,11 @@ function connect(ticket, api) {
     log('caça', 'Confirmou o destino aleatório do Teleporte.');
   }
 
-  async function tryEmptyShortcut(rule) {
+  async function tryEmptyShortcut(rule, hasMonsters) {
     if (!rule?.enabled || emptyCheckRunning) return false;
     emptyCheckRunning = true;
     try {
-      const count = await api.server.request('torrenearby', 'count', { timeout: 2000 });
-      if (count.trim() !== '0' || stopped || !huntActive || !api.input.state().canMove) {
+      if (hasMonsters || stopped || !huntActive || !api.input.state().canMove) {
         withoutMonsterSince = null;
         return false;
       }
@@ -416,33 +415,27 @@ function connect(ticket, api) {
     return false;
   }
 
-  async function huntByMapRules(rules) {
-    const player = position();
-    if (!player) return false;
-    const reply = await api.server.request('torretargets', 'nearby', { timeout: 2000 });
-    if (stopped || !huntActive || !api.input.state().canMove) return true;
-    const candidates = reply.split(';').flatMap(record => {
-      const fields = record.replace(/^[-\s]+/, '').trim().split(',');
-      if (fields.length !== 4 || fields.some(field => !/^\d+$/.test(field))) return [];
-      const [id, type, x, y] = fields.map(Number);
-      const rule = rules[type];
-      if (rule?.action === 'ignore') return [];
-      return [{ id, type, rule, position: [x, y], distance: Math.max(Math.abs(x - player[0]), Math.abs(y - player[1])) }];
+  async function huntTarget(map) {
+    const mapSession = requestHuntPoll;
+    const targets = await api.server.request('torretargets', 'nearby', { timeout: 2000 });
+    if (stopped || !huntActive || mapSession !== requestHuntPoll || !api.input.state().canMove) return { handled: true };
+    const response = await exchange('huntTargets', {
+      map, targets,
+      current: performance.now() < fighting?.retryAt ? fighting.id : undefined,
+      strategyTarget: strategyRun?.id,
     });
-    const current = candidates.find(({ id }) => id === fighting?.id);
-    if (current && JSON.stringify(current.rule) === fighting.rule
-        && performance.now() < fighting.retryAt) {
-      fighting.position = current.position;
-      return true;
+    if (response.status === 409) return { handled: true };
+    if (!response.ok) throw new Error('O Core não retornou uma decisão de caça.');
+    const { target, hasMonsters } = await response.json();
+    if (stopped || !huntActive || mapSession !== requestHuntPoll || !api.input.state().canMove) return { handled: true };
+    if (target?.action === 'hold') {
+      if (fighting?.id === target.id) fighting.position = target.position;
+      return { handled: true };
     }
-    if (strategyRun && !candidates.some(candidate =>
-      candidate.id === strategyRun.id && candidate.rule?.action === 'strategy')) strategyRun = null;
-    const target = candidates.find(candidate => candidate.id === strategyRun?.id && candidate.rule?.action === 'strategy')
-      ?? candidates.sort((a, b) => (a.rule?.priority ?? 3) - (b.rule?.priority ?? 3)
-      || a.distance - b.distance)[0];
-    if (!target) return false;
-    if (target.rule?.action === 'strategy') {
-      return runStrategy(target);
+    if (target?.action !== 'strategy' || strategyRun?.id !== target.id) strategyRun = null;
+    if (!target) return { handled: false, hasMonsters };
+    if (target.action === 'strategy') {
+      return { handled: await runStrategy(target), hasMonsters };
     }
     if (!pickupSupported && !warnedPickup) {
       log('coleta', 'Este cliente ainda não expõe a coleta por item. Os drops ficam no chão.', 'WARN');
@@ -451,9 +444,9 @@ function connect(ticket, api) {
     const accepted = await api.server.request('torreattack', String(target.id), { timeout: 2000 });
     if (accepted.trim() === '1') {
       fighting = { id: target.id, type: target.type, position: target.position, loot: target.rule?.loot,
-        rule: JSON.stringify(target.rule), retryAt: performance.now() + 4000 };
+        retryAt: performance.now() + 4000 };
     }
-    return accepted.trim() === '1';
+    return { handled: accepted.trim() === '1', hasMonsters };
   }
 
   function avoidPortals(areas, canMove) {
@@ -496,8 +489,8 @@ function connect(ticket, api) {
     return true;
   }
 
-  async function hunt(rule, mapRules, portalAreas) {
-    const { input, target } = api.snapshot();
+  async function hunt(rule, map, portalAreas) {
+    const { input } = api.snapshot();
     if (!input?.canMove) {
       warnHunt('Caça aguardando o cliente liberar o movimento do personagem.');
       return;
@@ -506,29 +499,20 @@ function connect(ticket, api) {
     const now = performance.now();
     if (teleportUntil > now) return;
     if (pickupSupported && pickPendingDrop()) return;
-    if (mapRules) {
-      try {
-        if (await huntByMapRules(mapRules)) {
-          withoutMonsterSince = null;
-          lastHuntWarning = '';
-          return;
-        }
-      } catch {
-        warnHunt('Caça aguardando a resposta do servidor à lista de alvos do mapa.');
-        return;
-      }
-    } else if (fighting && target?.id === fighting.id && target.hp !== 0 && now < fighting.retryAt) {
-      withoutMonsterSince = null;
+    let decision;
+    try {
+      decision = await huntTarget(map);
+    } catch {
+      warnHunt('Caça aguardando a lista de monstros ou a decisão da Torre.');
       return;
     }
-    if (!mapRules && attackNearest()) {
+    if (decision.handled) {
       withoutMonsterSince = null;
-      const current = api.snapshot().target;
-      fighting = current?.id ? { id: current.id, retryAt: now + 7000 } : null;
+      lastHuntWarning = '';
       return;
     }
     fighting = null;
-    if (await tryEmptyShortcut(rule) || stopped || !huntActive) return;
+    if (await tryEmptyShortcut(rule, decision.hasMonsters) || stopped || !huntActive) return;
     const moved = await walk(route[leg], false);
     if (moved) {
       const [x, y] = position();
@@ -748,8 +732,6 @@ function connect(ticket, api) {
         void readCharacter();
         healingRule = command.healing;
         heal(healingRule);
-        const mapRules = command.mapRules?.rules;
-        const rules = mapRules && Object.keys(mapRules).length ? mapRules : null;
         if (command.walk) await walk(command.walk);
         if (Array.isArray(command.walkTo) && !huntActive
             && !api.navigation?.walkTo(...command.walkTo)) {
@@ -764,7 +746,7 @@ function connect(ticket, api) {
         }
         if (huntActive && !command.walk && !command.attack && !stopped
             && !recoverStalledHunt(command.portalAreas ?? [])) {
-          await hunt(command.emptyShortcut, rules, command.portalAreas ?? []);
+          await hunt(command.emptyShortcut, name, command.portalAreas ?? []);
         }
       } catch {
         healingRule = null;

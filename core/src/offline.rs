@@ -903,6 +903,36 @@ pub(super) async fn game(
         .into_response()
 }
 
+fn choose_hunt_target(rules: &Value, targets: &str, position: [u64; 2], observation: &Value) -> Value {
+    let current = observation["current"].as_u64();
+    let strategy = observation["strategyTarget"].as_u64();
+    let mut any = false;
+    let mut best = None;
+    for record in targets.split(';') {
+        let mut fields = record.trim_start_matches(|c: char| c == '-' || c.is_whitespace())
+            .trim_end().split(',').map(str::parse::<u64>);
+        let (Some(Ok(id)), Some(Ok(kind)), Some(Ok(x)), Some(Ok(y)), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next(), fields.next())
+        else { continue };
+        if id == 0 { continue }
+        any = true;
+        let rule = &rules[kind.to_string().as_str()];
+        if rule["action"] == "ignore" { continue }
+        let action = if rule["action"] == "strategy" { "strategy" } else { "attack" };
+        let distance = position[0].abs_diff(x).max(position[1].abs_diff(y));
+        let hold = current == Some(id) && action == "attack";
+        let rank = (if hold { 0 } else if strategy == Some(id) && action == "strategy" { 1 } else { 2 },
+            rule["priority"].as_u64().unwrap_or(3), distance);
+        if best.as_ref().is_none_or(|(previous, _)| rank < *previous) {
+            best = Some((rank, json!({
+                "id": id, "type": kind, "position": [x,y], "rule": rule,
+                "action": if hold { "hold" } else { action }
+            })));
+        }
+    }
+    json!({"hasMonsters":any, "target":best.map(|(_, target)| target)})
+}
+
 fn exchange(offline: &Offline, body: &str, desktop: bool, portals: &crate::maps::Portals) -> Response {
     let Ok(message) = serde_json::from_str::<Value>(body) else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -974,6 +1004,28 @@ fn exchange(offline: &Offline, body: &str, desktop: bool, portals: &crate::maps:
     }
     if launch.profile.is_some() {
         return StatusCode::FORBIDDEN.into_response();
+    }
+    if message["event"] == "huntTargets" {
+        let Some(map) = launch.state["map"].as_str().filter(|map| message["map"] == *map) else {
+            return StatusCode::CONFLICT.into_response();
+        };
+        if launch.state["state"] != "in_map" || !launch.hunting
+            || launch.hunt_route.is_some() || launch.auto_sale_trip.is_some()
+            || launch.town_trip.is_some() || launch.route_started.is_some()
+        {
+            return StatusCode::CONFLICT.into_response();
+        }
+        let Some(targets) = message["targets"].as_str() else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let Some(position) = launch.state["position"].as_array().filter(|position| position.len() == 2) else {
+            return StatusCode::CONFLICT.into_response();
+        };
+        let (Some(x), Some(y)) = (position[0].as_u64(), position[1].as_u64()) else {
+            return StatusCode::CONFLICT.into_response();
+        };
+        let rules = &launch.settings["map-rules"][map.trim_end_matches(".gat")]["rules"];
+        return Json(choose_hunt_target(rules, targets, [x, y], &message)).into_response();
     }
     launch.state = match message["event"].as_str() {
         Some("map")
@@ -1433,6 +1485,28 @@ mod tests {
         offline.hunt_destination(id, Some(&Value::Null)).unwrap();
         assert_eq!(offline.hunt_destination(id, None).unwrap(), Value::Null);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tower_selects_targets_by_rules_and_keeps_existing_combat() {
+        let rules = json!({
+            "1": {"action":"ignore","priority":1},
+            "2": {"action":"attack","priority":5},
+            "3": {"action":"strategy","priority":2}
+        });
+        let list = "-10,1,1,1;-20,2,1,2;-30,3,5,5;-";
+        let selected = choose_hunt_target(&rules, list, [1,1], &json!({}));
+        assert_eq!(selected["target"]["id"], 30);
+        assert_eq!(selected["target"]["action"], "strategy");
+        let held = choose_hunt_target(&rules, list, [1,1], &json!({"current":20}));
+        assert_eq!(held["target"]["action"], "hold");
+        assert_eq!(held["target"]["id"], 20);
+        let default = choose_hunt_target(&Value::Null, "21,2,2,3;20,2,1,2;", [1,1], &json!({}));
+        assert_eq!(default["target"]["id"], 20);
+        assert_eq!(choose_hunt_target(&rules, "10,1,1,1;", [1,1], &json!({})),
+            json!({"hasMonsters":true,"target":null}));
+        assert_eq!(choose_hunt_target(&rules, "-", [1,1], &json!({})),
+            json!({"hasMonsters":false,"target":null}));
     }
 
     #[test]
