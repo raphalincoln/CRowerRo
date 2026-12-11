@@ -784,8 +784,8 @@ body[data-state="RUNNING"] .panel--status { animation: glow 2.4s ease-in-out inf
   display: grid;
   place-content: center;
   justify-items: center;
-  gap: 8px;
-  width: 6rem;
+  gap: 5px;
+  width: 7.25rem;
   height: 6rem;
   padding: 6px;
   border-radius: 4px;
@@ -798,6 +798,57 @@ body[data-state="RUNNING"] .panel--status { animation: glow 2.4s ease-in-out inf
   font-size: 23px;
   line-height: 1;
 }
+.hunt-saved-state { color: var(--text-dim); font-size: 10px; }
+.hunt-saved-state[data-enabled="true"] { color: var(--cyan); }
+.tower-dialog label.hunt-toggle {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px 12px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  cursor: pointer;
+}
+.hunt-toggle .dialog-help { grid-column: 1 / -1; }
+.hunt-toggle__control {
+  position: relative;
+  display: grid;
+  grid-template-columns: 34px 8ch;
+  align-items: center;
+  gap: 7px;
+}
+.hunt-toggle__control input[role="switch"] {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.hunt-toggle__track {
+  display: block;
+  height: 18px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+}
+.hunt-toggle__track::after {
+  content: "";
+  display: block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--text-dim);
+}
+.hunt-toggle__control input:checked + .hunt-toggle__track { border-color: var(--cyan); }
+.hunt-toggle__control input:checked + .hunt-toggle__track::after { transform: translateX(15px); background: var(--cyan); }
+.hunt-toggle__control input:focus-visible + .hunt-toggle__track { outline: 2px solid var(--cyan); outline-offset: 2px; }
+.hunt-toggle__value { font-size: 11px; color: var(--text-dim); }
+.hunt-toggle__value span:last-child,
+.hunt-toggle__control input:checked ~ .hunt-toggle__value span:first-child { display: none; }
+.hunt-toggle__control input:checked ~ .hunt-toggle__value span:last-child { display: inline; color: var(--cyan); }
 [data-open-setting="hunt-destination"] { --setting-icon: "⌖"; }
 [data-open-setting="hunt-setting-1"] { --setting-icon: "↻"; }
 [data-open-setting="hunt-setting-2"] { --setting-icon: "✚"; }

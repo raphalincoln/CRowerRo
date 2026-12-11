@@ -1,5 +1,5 @@
 import { esc, norm } from '../util/format.js';
-import { validMonsterStrategy } from '../core/monsterStrategy.js?v=strategy-keys';
+import { SKILL_TARGETS, validMonsterStrategy } from '../core/monsterStrategy.js';
 
 /** Ações possíveis por monstro (valor no protocolo → rótulo/ajuda na tela). */
 export const MONSTER_ACTIONS = [
@@ -214,14 +214,15 @@ export class MonsterControl {
       this.#changed();
     });
     el.detail.addEventListener('click', (e) => {
-      if (e.target.closest('[data-create-strategy]')) {
+      if (e.target.closest('[data-create-strategy], [data-edit-strategy]')) {
         const rule = this.#rule(this.#mobId);
+        const editing = e.target.closest('[data-edit-strategy]') ? rule.strategy : null;
         this.#strategies.open((strategy) => {
           rule.strategy = structuredClone(strategy);
           this.#renderDetail();
           el.detail.querySelector('[data-strategy]')?.focus();
           this.#changed();
-        });
+        }, editing);
         return;
       }
       const btn = e.target.closest('[data-loot]');
@@ -460,7 +461,7 @@ export class MonsterControl {
       ? [...items, strategy] : items;
     const steps = validMonsterStrategy(strategy) ? strategy.steps.map((step) => `<li>${step.repeat}×
       ${step.type === 'attack' ? 'Ataque normal'
-        : step.slot == null ? `${esc(step.skill)} (nível ${step.level})` : `F${step.slot + 1}`}</li>`).join('') : '';
+        : step.slot == null ? `${esc(step.skill)} (nível ${step.level})` : `F${step.slot + 1} · ${SKILL_TARGETS[step.target ?? 'none']}`}</li>`).join('') : '';
     return `<div class="mob-strategy">
       <label>Estratégia salva
         <select data-strategy>
@@ -469,6 +470,7 @@ export class MonsterControl {
         </select>
       </label>
       <button class="btn" type="button" data-create-strategy>Definir estratégia</button>
+      ${steps ? '<button class="btn" type="button" data-edit-strategy>Editar estratégia</button>' : ''}
       ${steps ? `<ol>${steps}</ol>` : ''}
     </div>`;
   }

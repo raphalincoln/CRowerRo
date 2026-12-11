@@ -1,10 +1,11 @@
 import { requestLabCommand as request } from '../core/LabTransport.js';
-import { EventConsole } from './EventConsole.js?v=tower-overview';
-import { CharacterPanel } from './CharacterPanel.js?v=offline';
-import { MonsterControl } from './MonsterControl.js?v=hunt-destination';
-import { MonsterStrategies } from './MonsterStrategies.js?v=modal-guide';
+import { EventConsole } from './EventConsole.js';
+import { CharacterPanel } from './CharacterPanel.js';
+import { MonsterControl } from './MonsterControl.js';
+import { MonsterStrategies } from './MonsterStrategies.js';
 import { fmtDuration } from '../util/format.js';
 import { TerrainMap } from './TerrainMap.js';
+import { skillTargetOptions } from '../core/monsterStrategy.js';
 import { mountPendingSettings } from './PendingSettings.js';
 
 const combatStatus = {
@@ -30,10 +31,33 @@ export async function mountOfflineActions(profileId) {
   const feedback = $('#offline-feedback');
   const status = $('#sys-state-label');
   const pendingBanner = $('#settings-pending');
+  const savedHuntStates = {
+    'offline.recovery': ['hunt-setting-1', rule => rule.automatic],
+    'offline.healing': ['hunt-setting-2', rule => rule.enabled],
+    'offline.emptyShortcut': ['hunt-setting-3', rule => rule.enabled],
+    'offline.periodicShortcuts': ['hunt-setting-4', rules => rules.some(rule => rule.enabled)],
+    'offline.autoSale': ['hunt-setting-5', rule => rule.enabled],
+  };
+  function showSavedHuntState(command, config) {
+    const setting = savedHuntStates[command];
+    if (!setting) return;
+    const [dialog, isEnabled] = setting;
+    const button = $(`[data-open-setting="${dialog}"]`);
+    let indicator = button.querySelector('.hunt-saved-state');
+    if (!indicator) {
+      indicator = document.createElement('small');
+      indicator.className = 'hunt-saved-state';
+      button.append(indicator);
+    }
+    const enabled = isEnabled(config);
+    indicator.dataset.enabled = enabled;
+    indicator.textContent = enabled ? 'Salvo · Ligado' : 'Salvo · Desligado';
+  }
   mountPendingSettings(pendingBanner.querySelector('button'), $('#pending-settings-dialog'),
     () => request('offline.pendingSettings', { profileId }));
   async function saveConfig(command, args) {
     const result = await request(command, { profileId, ...args });
+    showSavedHuntState(command, args.rule ?? args.rules);
     void refresh();
     return result;
   }
@@ -284,12 +308,13 @@ export async function mountOfflineActions(profileId) {
     const online = session?.state === 'in_map';
     const canWalk = online && Array.isArray(session.position);
     const hunting = online && session.hunting;
+    const huntStuck = hunting && session.huntStuck;
     const traveling = online && session.huntDestination;
     const selling = online && session.autoSelling;
     const pendingHunt = !online && session.hunting;
     townSubmit.disabled = !online || busy || selling;
     returnHunt.disabled = !online || busy || selling;
-    status.textContent = online ? (selling ? 'AUTO VENDAS' : traveling ? 'EM DESLOCAMENTO' : hunting ? 'CAÇA ATIVA' : 'NO MAPA')
+    status.textContent = online ? (selling ? 'AUTO VENDAS' : traveling ? 'EM DESLOCAMENTO' : huntStuck ? 'CAÇA TRAVADA' : hunting ? 'CAÇA ATIVA' : 'NO MAPA')
       : session?.state === 'closed' ? (session.recoverable && session.automaticRecovery
         ? 'AGUARDANDO CLIENTE' : 'SESSÃO ENCERRADA')
         : session?.state === 'reconnecting' ? 'RECONECTANDO'
@@ -299,7 +324,7 @@ export async function mountOfflineActions(profileId) {
     $('#t-link').dataset.link = online ? 'connected' : 'down';
     $('#t-link').textContent = online ? 'OK' : 'INATIVA';
     $('#meta-state').textContent = status.textContent;
-    $('#meta-reason').textContent = online ? (selling ? 'Venda e retorno em andamento' : traveling ? 'Destino: ' + traveling : hunting ? 'Caça em execução' : 'Aguardando comando')
+    $('#meta-reason').textContent = online ? (selling ? 'Venda e retorno em andamento' : traveling ? 'Destino: ' + traveling : huntStuck ? 'Sem progresso após duas tentativas de deslocamento' : hunting ? 'Caça em execução' : 'Aguardando comando')
       : session.message ?? 'Aguardando o cliente';
     $('#map-stats').textContent = online ? session.map : '—';
     terrain.update(online ? session.map : null, canWalk ? session.position : null, canWalk && !hunting && !traveling && !selling && !busy);
@@ -371,19 +396,28 @@ export async function mountOfflineActions(profileId) {
 
   hunt.addEventListener('click', () => send('offline.hunt', { enabled: !session.hunting && !session.huntDestination && !session.autoSelling }));
   reconnect.addEventListener('click', () => send('offline.reconnect'));
-  function addPeriodicRule({ id = crypto.randomUUID(), slot = 0, intervalMs = 1500, enabled = true } = {}) {
+  function addPeriodicRule({ id = crypto.randomUUID(), slot = 0, intervalMs = 1500, enabled = true, target = 'none' } = {}) {
     const row = document.createElement('fieldset');
     row.dataset.ruleId = id;
     row.innerHTML = `
-      <label><span><input type="checkbox" data-periodic-enabled /> Ativo</span></label>
+      <label class="hunt-toggle">
+        <span class="hunt-toggle__label">Repetir este atalho</span>
+        <span class="hunt-toggle__control">
+          <input type="checkbox" role="switch" data-periodic-enabled />
+          <span class="hunt-toggle__track" aria-hidden="true"></span>
+          <span class="hunt-toggle__value" aria-hidden="true"><span>Desligado</span><span>Ligado</span></span>
+        </span>
+      </label>
       <label>Tecla no jogo <select data-periodic-slot>${Array.from({ length: 9 }, (_, n) =>
         `<option value="${n}">F${n + 1}</option>`).join('')}</select></label>
+      <label>Alvo <select data-periodic-target>${skillTargetOptions}</select></label>
       <label>Intervalo (ms)
         <input data-periodic-interval type="number" min="1" max="2147483647" step="1" required />
       </label>
       <button class="link-btn" type="button">Remover atalho</button>`;
     row.querySelector('[data-periodic-enabled]').checked = enabled;
     row.querySelector('[data-periodic-slot]').value = slot;
+    row.querySelector('[data-periodic-target]').value = target;
     row.querySelector('[data-periodic-interval]').value = intervalMs;
     row.querySelector('button').addEventListener('click', () => row.remove());
     periodicList.append(row);
@@ -395,6 +429,7 @@ export async function mountOfflineActions(profileId) {
     const rules = Array.from(periodicList.children, row => ({
       id: row.dataset.ruleId,
       slot: Number(row.querySelector('[data-periodic-slot]').value),
+      target: row.querySelector('[data-periodic-target]').value,
       intervalMs: row.querySelector('[data-periodic-interval]').valueAsNumber,
       enabled: row.querySelector('[data-periodic-enabled]').checked,
     }));
@@ -513,6 +548,7 @@ export async function mountOfflineActions(profileId) {
       })
       .catch(error => { destination.querySelector('[role="status"]').textContent = error.message; });
     request('offline.autoSale', { profileId }).then(rule => {
+      showSavedHuntState('offline.autoSale', rule);
       sale.elements.enabled.checked = rule.enabled;
       sale.elements.threshold.value = rule.threshold;
       sale.elements.slot.value = rule.slot;
@@ -521,6 +557,10 @@ export async function mountOfflineActions(profileId) {
     request('offline.strategies', { profileId }).then(rules => strategies.load(rules))
       .catch(error => log('WARN', error.message, 'estratégia'));
     periodicRules.forEach(addPeriodicRule);
+    showSavedHuntState('offline.periodicShortcuts', periodicRules);
+    showSavedHuntState('offline.emptyShortcut', shortcut);
+    showSavedHuntState('offline.recovery', connectionRule);
+    showSavedHuntState('offline.healing', rule);
     periodicAdd.disabled = false;
     periodicSave.disabled = false;
     mapRules = { ...mapRules, ...savedMapRules };

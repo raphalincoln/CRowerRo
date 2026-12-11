@@ -11,55 +11,49 @@
  * - O canvas é desenhado todo frame (interpolação), independente de eventos.
  * - Aba oculta: rAF para; um timer de 1 s drena a fila para não acumular memória.
  */
-import { CoreBridge } from './core/CoreBridge.js';
-import { installLabTransport } from './core/LabTransport.js';
+import { CoreBridge, resyncOnGap } from './core/CoreBridge.js';
+import { installLabTransport, watchLabEvents } from './core/LabTransport.js';
 import { createInitialState, reduce } from './core/store.js';
+import { EventQueue, drainInBackground } from './core/EventQueue.js';
+import { selectRoute } from './core/routes.js';
 import { StatusPanel } from './ui/StatusPanel.js';
 import { CharacterPanel } from './ui/CharacterPanel.js';
-import { MonsterControl } from './ui/MonsterControl.js?v=drop-sale';
-import { MonsterStrategies } from './ui/MonsterStrategies.js?v=modal-guide';
-import { EventConsole } from './ui/EventConsole.js?v=tower-overview';
+import { MonsterControl } from './ui/MonsterControl.js';
+import { MonsterStrategies } from './ui/MonsterStrategies.js';
+import { EventConsole } from './ui/EventConsole.js';
 import { StrategyMatrix } from './ui/StrategyMatrix.js';
 import { NavMap } from './ui/NavMap.js';
-import { Controls } from './ui/Controls.js?v=sequence';
+import { Controls } from './ui/Controls.js';
 import { waitForAccess } from './ui/AccessProfile.js';
-import { mountLabProfiles } from './ui/LabProfiles.js?v=action';
-import { mountOfflineActions } from './ui/OfflineActions.js?v=pending-comparison';
+import { mountLabProfiles } from './ui/LabProfiles.js';
+import { mountOfflineActions } from './ui/OfflineActions.js';
 import { mountTestServer } from './ui/TestServer.js';
 import { createSequencePlanner } from './ui/SequencePlanner.js';
 
 const $ = (s) => document.querySelector(s);
 
 async function boot() {
-  // Sem host nativo (ou ?mock na URL) → carrega o mock. Em produção este import nunca roda.
-  const params = new URLSearchParams(location.search);
-  const useLab = document.querySelector('meta[name="crowerro-host"]')?.content === 'lab' && !params.has('mock');
-  const profileId = params.get('perfil');
-  const testSession = params.get('ensaio');
+  const route = selectRoute(location.search, {
+    lab: $('meta[name="crowerro-host"]')?.content === 'lab',
+    native: !!window.nativeCore,
+  });
+  if (route.page === 'dashboard') return mountDashboard(route);
+  $('#access-screen').hidden = true;
+  if (route.page === 'offline') return mountOfflineActions(route.profileId);
+  if (route.page === 'test-login') return mountTestServer($('#test-server-screen'));
+  return mountLabProfiles($('#lab-profile-screen'));
+}
+
+async function mountDashboard({ useLab, profileId, testSession, useMock, autostart }) {
+  let deliverLabEvents;
   if (useLab) {
-    if (params.has('offline')) {
-      $('#access-screen').hidden = true;
-      mountOfflineActions(params.get('offline'));
-      return;
-    }
-    if (testSession === '') {
-      $('#access-screen').hidden = true;
-      mountTestServer($('#test-server-screen'));
-      return;
-    }
-    if (!profileId && !testSession && !params.has('consulta')) {
-      $('#access-screen').hidden = true;
-      mountLabProfiles($('#lab-profile-screen'));
-      return;
-    }
-    installLabTransport(profileId, testSession);
+    deliverLabEvents = installLabTransport(profileId, testSession);
     $('#lab-tools').hidden = false;
     if (testSession) $('#lab-tools .mock-tools__tag').textContent = 'SERVIDOR DE TESTE RUST';
-    $('#lab-refresh').addEventListener('click', () => location.reload());
+    if (testSession) $('#lab-refresh').addEventListener('click', () => location.reload());
     $('#strategy-form').inert = true;
   }
-  const useMock = !window.nativeCore || params.has('mock');
-  if (useMock && !params.has('autostart')) await waitForAccess($('#access-form'));
+  if (useMock && !autostart) await waitForAccess($('#access-form'));
   $('#access-screen').hidden = true;
   $('.topbar').hidden = false;
   $('.layout').hidden = false;
@@ -68,9 +62,9 @@ async function boot() {
     installMockCore();
   }
 
-  const bridge = new CoreBridge({ timeoutMs: 4000 });
+  const bridge = new CoreBridge();
   let state = createInitialState();
-  const queue = [];
+  const queue = new EventQueue();
   const enqueue = (e) => queue.push(e);
 
   const eventConsole = new EventConsole($('.panel--console'));
@@ -161,6 +155,15 @@ async function boot() {
 
   // ---- telemetria da UI
   const tLink = $('#t-link'), tEps = $('#t-eps'), tFps = $('#t-fps'), tSeq = $('#t-seq');
+  const rtt = [];
+  bridge.on('bridge:rtt', ({ ms }) => {
+    rtt.push(ms);
+    if (rtt.length > 120) rtt.shift();
+    const ordered = [...rtt].sort((a, b) => a - b);
+    for (const [selector, percentile] of [['#t-rtt-p50', 0.5], ['#t-rtt-p95', 0.95]]) {
+      $(selector).textContent = Math.round(ordered[Math.ceil(ordered.length * percentile) - 1]) + ' ms';
+    }
+  });
   const setLink = (s) => { tLink.dataset.link = s; tLink.textContent = s === 'connected' ? 'OK' : s === 'down' ? 'FORA' : '…'; };
   bridge.on('bridge:status', ({ status }) => {
     setLink(status);
@@ -171,22 +174,8 @@ async function boot() {
   bridge.on('*', enqueue);
 
   // ---- perda de sequência → snapshot autoritativo
-  let resyncing = false;
-  bridge.on('bridge:gap', async ({ expected, received }) => {
-    log('WARN', `Gap de sequência (esperado ${expected}, recebido ${received}); ressincronizando`, 'bridge');
-    if (resyncing) return;
-    resyncing = true;
-    try {
-      const snap = await bridge.invoke('state.snapshot');
-      bridge.resetSequence(snap.seq);
-      enqueue({ type: 'snapshot', ts: Date.now(), data: snap.state });
-      log('INFO', `Snapshot aplicado (seq ${snap.seq})`, 'bridge');
-    } catch (err) {
-      log('CRITICAL', `Falha na ressincronização: ${err.message}`, 'bridge');
-    } finally {
-      resyncing = false;
-    }
-  });
+  const applySnapshot = snap => enqueue({ type: 'snapshot', ts: Date.now(), data: snap.state });
+  const resync = resyncOnGap(bridge, applySnapshot, log);
 
   // ---- ferramentas do mock
   if (useMock) {
@@ -201,8 +190,8 @@ async function boot() {
   // ---- loop
   let evtWindow = 0;
   function flush() {
-    if (!queue.length) return;
-    const batch = queue.splice(0);
+    if (!queue.size) return;
+    const { events: batch, dropped } = queue.drain();
     for (const e of batch) {
       try { state = reduce(state, e); } catch (err) { console.error('[reduce]', e.type, err); }
     }
@@ -215,6 +204,10 @@ async function boot() {
     map.setWorld(state.world);
     map.setSystemState(state.system.state);
     eventConsole.ingest(batch);
+    if (dropped) {
+      log('WARN', `${dropped} evento(s) mais antigo(s) descartado(s) pelo limite da fila.`, 'fila');
+      resync.recover();
+    }
   }
 
   let last = performance.now();
@@ -241,19 +234,49 @@ async function boot() {
     requestAnimationFrame(frame);
   }
   requestAnimationFrame(frame);
-  setInterval(() => { if (document.hidden) flush(); }, 1000);
+  const stopBackgroundDrain = drainInBackground(document, flush);
+  addEventListener('pagehide', stopBackgroundDrain, { once: true });
 
   // ---- handshake
   try {
-    const hello = await bridge.connect();
-    bridge.resetSequence(hello.snapshot.seq);
-    enqueue({ type: 'snapshot', ts: Date.now(), data: hello.snapshot.state });
+    const hello = await bridge.connect(applySnapshot);
     flush();
+    if (useLab && !testSession) {
+      let polling = false;
+      let lastError = '';
+      const transportLabel = $('#lab-tools .mock-tools__tag');
+      const showTransport = (active) => {
+        transportLabel.textContent = 'LABORATÓRIO · ' + (active ? 'SSE' : 'HTTP');
+      };
+      const poll = async () => {
+        if (polling || resync.pending || document.hidden) return;
+        polling = true;
+        try {
+          const { events, error } = await bridge.invoke('session.poll', { after: bridge.lastSeq });
+          deliverLabEvents(events);
+          if (error && error.message !== lastError) log('WARN', error.message, 'laboratório');
+          lastError = error?.message ?? '';
+        } catch (error) {
+          if (lastError !== error.message) log('WARN', error.message, 'bridge');
+          lastError = error.message;
+        } finally {
+          polling = false;
+        }
+      };
+      const unsubscribe = watchLabEvents({
+        profileId, after: bridge.lastSeq,
+        onEvent: event => deliverLabEvents([event]),
+        onStatus: showTransport,
+        poll,
+      });
+      $('#lab-refresh').addEventListener('click', poll);
+      addEventListener('pagehide', unsubscribe, { once: true });
+    }
     if (testSession && useLab) showTestCombat(hello.snapshot);
     log('INFO', `Conectado a ${hello.core} · protocolo v${hello.protocol}${useMock ? ' · SIMULADOR' : ''}`, 'bridge');
     monsters.init();
     // ?autostart → dispara a sequência após o handshake (demos / capturas)
-    if (!useLab && params.has('autostart')) {
+    if (!useLab && autostart) {
       enqueue({ type: 'ui:command_pending', ts: Date.now(), data: { cmd: 'sequence.start' } });
       bridge.invoke('sequence.start')
         .catch((err) => log('CRITICAL', `autostart falhou: ${err.message}`, 'bridge'))

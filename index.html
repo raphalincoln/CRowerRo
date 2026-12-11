@@ -4,8 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SAPD · Torre de Controle</title>
-  <link rel="stylesheet" href="css/main.css?v=pending-comparison" />
-  <script type="module" src="js/main.js?v=pending-comparison"></script>
+  <link rel="stylesheet" href="css/main.css" />
+  <script type="module" src="js/main.js"></script>
 </head>
 <body data-state="IDLE">
   <main id="test-server-screen" class="access-screen" hidden>
@@ -155,6 +155,7 @@
       <span title="Eventos recebidos por segundo">EVT/s <b id="t-eps">0</b></span>
       <span title="Quadros por segundo">QPS <b id="t-fps">0</b></span>
       <span title="Último número de sequência">SEQ <b id="t-seq">0</b></span>
+      <span title="Percentis das últimas 120 respostas">RTT p50 <b id="t-rtt-p50">—</b> · p95 <b id="t-rtt-p95">—</b></span>
     </div>
 
     <div class="mock-tools mono" id="mock-tools" hidden>
@@ -500,8 +501,8 @@
     <header class="tower-dialog__header"><h2 id="hunt-setting-1-title">Reconexão</h2><p id="hunt-setting-1-title-description">Defina o que a Torre faz quando perde contato com o jogo.</p></header>
     <p class="modal-note">Mudanças salvas entram em vigor após reiniciar a Torre e o jogo.</p>
     <form id="offline-recovery" class="lab-profile-form">
-            <label><span><input type="checkbox" name="automatic" /> Reconectar automaticamente</span><small class="dialog-help">Tenta recuperar a conexão com o cliente do jogo que já está aberto.</small></label>
-            <label><span><input type="checkbox" name="resume" /> Retomar a caça após reconectar</span><small class="dialog-help">Retoma somente se a caça estava ativa antes da queda.</small></label>
+            <label class="hunt-toggle"><span class="hunt-toggle__label">Reconectar automaticamente</span><span class="hunt-toggle__control"><input type="checkbox" role="switch" name="automatic" /><span class="hunt-toggle__track" aria-hidden="true"></span><span class="hunt-toggle__value" aria-hidden="true"><span>Desligado</span><span>Ligado</span></span></span><small class="dialog-help">Tenta recuperar a conexão com o cliente do jogo que já está aberto.</small></label>
+            <label class="hunt-toggle"><span class="hunt-toggle__label">Retomar a caça após reconectar</span><span class="hunt-toggle__control"><input type="checkbox" role="switch" name="resume" /><span class="hunt-toggle__track" aria-hidden="true"></span><span class="hunt-toggle__value" aria-hidden="true"><span>Desligado</span><span>Ligado</span></span></span><small class="dialog-help">Retoma somente se a caça estava ativa antes da queda.</small></label>
             <p class="muted" role="status"></p>
       <div class="access-actions"><button class="btn" type="button" data-close-setting>Fechar</button><button class="btn btn--primary" type="submit" disabled>Salvar reconexão</button></div>
           </form>
@@ -511,7 +512,7 @@
     <header class="tower-dialog__header"><h2 id="hunt-setting-2-title">Cura por atalho</h2><p id="hunt-setting-2-title-description">Acione uma tecla do jogo quando o HP ficar abaixo do limite escolhido.</p></header>
     <p class="modal-note">Mudanças salvas entram em vigor após reiniciar a Torre e o jogo.</p>
     <form id="offline-healing" class="lab-profile-form">
-            <label><span><input type="checkbox" name="enabled" /> Ativar cura automática</span></label>
+            <label class="hunt-toggle"><span class="hunt-toggle__label">Cura automática</span><span class="hunt-toggle__control"><input type="checkbox" role="switch" name="enabled" /><span class="hunt-toggle__track" aria-hidden="true"></span><span class="hunt-toggle__value" aria-hidden="true"><span>Desligado</span><span>Ligado</span></span></span></label>
             <label>Usar quando o HP estiver abaixo de (%) <input type="number" name="threshold" min="1" max="100" step="1" value="40" required /><small class="dialog-help">Exemplo: com 80%, a cura é acionada quando o HP cai abaixo de 80% do máximo.</small></label>
             <label>Atalho da poção no jogo
               <select name="slot"><option value="0">F1</option><option value="1">F2</option><option value="2">F3</option><option value="3">F4</option><option value="4">F5</option><option value="5">F6</option><option value="6">F7</option><option value="7">F8</option><option value="8">F9</option></select>
@@ -525,13 +526,13 @@
     <header class="tower-dialog__header"><h2 id="hunt-setting-3-title">Atalho sem monstros</h2><p id="hunt-setting-3-title-description">Use um atalho após um período sem monstros nas proximidades.</p></header>
     <p class="modal-note">Mudanças salvas entram em vigor após reiniciar a Torre e o jogo.</p>
     <form id="offline-empty-shortcut" class="lab-profile-form">
-            <label><span><input type="checkbox" name="enabled" /> Usar atalho durante a caça se não houver monstros por perto</span></label>
+            <label class="hunt-toggle"><span class="hunt-toggle__label">Atalho automático</span><span class="hunt-toggle__control"><input type="checkbox" role="switch" name="enabled" /><span class="hunt-toggle__track" aria-hidden="true"></span><span class="hunt-toggle__value" aria-hidden="true"><span>Desligado</span><span>Ligado</span></span></span></label>
             <label>Tecla que aciona o teleporte
               <select name="slot"><option value="0">F1</option><option value="1">F2</option><option value="2">F3</option><option value="3">F4</option><option value="4">F5</option><option value="5">F6</option><option value="6">F7</option><option value="7">F8</option><option value="8">F9</option></select>
             </label>
             <label>Tempo sem monstros por perto (segundos)
               <input type="number" name="delaySeconds" min="0" max="3600" step="1" value="3" required /><small class="dialog-help">A contagem recomeça quando um monstro aparece. Com 0, o atalho pode ser usado na primeira verificação sem monstros.</small></label>
-            <label><span><input type="checkbox" name="confirm" /> Confirmar com Enter se abrir o Teleporte</span><small class="dialog-help">Use quando a habilidade abrir uma confirmação. Para uma Asa de Mosca, deixe desmarcado.</small></label>
+            <label class="hunt-toggle"><span class="hunt-toggle__label">Confirmar Teleporte com Enter</span><span class="hunt-toggle__control"><input type="checkbox" role="switch" name="confirm" /><span class="hunt-toggle__track" aria-hidden="true"></span><span class="hunt-toggle__value" aria-hidden="true"><span>Desligado</span><span>Ligado</span></span></span><small class="dialog-help">Use quando a habilidade abrir uma confirmação. Para uma Asa de Mosca, deixe desmarcado.</small></label>
             <p class="muted" role="status"></p>
       <div class="access-actions"><button class="btn" type="button" data-close-setting>Fechar</button><button class="btn btn--primary" type="submit" disabled>Salvar atalho da caça</button></div>
           </form>
@@ -541,7 +542,7 @@
     <header class="tower-dialog__header"><h2 id="hunt-setting-4-title">Atalhos periódicos</h2><p id="hunt-setting-4-title-description">Configure teclas que se repetem durante a caçada. Cada atalho tem seu próprio intervalo.</p></header>
     <p class="modal-note">Mudanças salvas entram em vigor após reiniciar a Torre e o jogo.</p>
     <form id="offline-periodic" class="lab-profile-form">
-            <p class="modal-note">Use milissegundos (ms). 1.000 ms equivalem a 1 segundo.</p>
+            <p class="modal-note">Adicione uma linha por atalho. Use 1.000 ms para repetir a cada segundo ou 5.000 ms para repetir a cada cinco segundos.</p>
             <div data-periodic-list></div>
             <button class="btn" type="button" data-add-periodic disabled>Adicionar atalho</button>
             <p class="muted" role="status"></p>
@@ -553,7 +554,7 @@
     <header class="tower-dialog__header"><h2 id="hunt-setting-5-title">Auto Vendas</h2><p id="hunt-setting-5-title-description">Leve o personagem à Florista Mel quando o peso alcançar o limite e volte ao mapa de caça após vender.</p></header>
     <p class="modal-note">Mudanças salvas entram em vigor após reiniciar a Torre e o jogo.</p>
     <form id="offline-auto-sale" class="lab-profile-form">
-      <label><span><input type="checkbox" name="enabled" /> Ativar venda automática durante a caça</span></label>
+      <label class="hunt-toggle"><span class="hunt-toggle__label">Venda automática</span><span class="hunt-toggle__control"><input type="checkbox" role="switch" name="enabled" /><span class="hunt-toggle__track" aria-hidden="true"></span><span class="hunt-toggle__value" aria-hidden="true"><span>Desligado</span><span>Ligado</span></span></span></label>
       <label>Ir à Florista Mel quando o peso atingir (%)
         <input name="threshold" type="number" min="1" max="100" value="80" required /><small class="dialog-help">O limite se refere à capacidade máxima de carga do personagem.</small></label>
       <label>Atalho da Asa de Borboleta

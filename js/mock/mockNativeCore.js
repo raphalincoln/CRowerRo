@@ -490,9 +490,10 @@ export function installMockCore({ latencyMs = 12 } = {}) {
     'world.source': async () => (await getWorld()).source,
 
     // ---- regras de monstros por mapa
-    'monsters.apply': async ({ map, rules }) => {
+    'monsters.apply': async ({ map, rules }, checkOperation) => {
       const err = await validateMonsterRules(map, rules);
       if (err) throw ['INVALID_ARGUMENT', err];
+      checkOperation();
       const revision = (sim.monsterRules[map]?.revision ?? 0) + 1;
       sim.monsterRules[map] = { rules: structuredClone(rules), revision };
       emit('monsters:applied', { map, rules: structuredClone(rules), revision });
@@ -500,16 +501,35 @@ export function installMockCore({ latencyMs = 12 } = {}) {
     },
   };
 
+  const cancelled = new Map();
   const core = {
     postMessage(json) {
       let msg;
       try { msg = JSON.parse(json); } catch { return; }
       if (msg.kind !== 'command') return;
+      const { operationId, deadlineMs } = msg.args ?? {};
+      if (msg.cmd === 'session.cancel') {
+        if (deadlineMs > Date.now()) cancelled.set(operationId, deadlineMs);
+        ok(msg.id, { status: deadlineMs > Date.now() ? 'requested' : 'expired' });
+        return;
+      }
+      const checkOperation = () => {
+        const now = Date.now();
+        for (const [id, expires] of cancelled) {
+          if (expires <= now) cancelled.delete(id);
+        }
+        if (deadlineMs <= now || cancelled.has(operationId)) {
+          throw ['CANCELLED', 'Mock: operação cancelada ou fora do prazo.'];
+        }
+      };
       setTimeout(async () => {
         const h = handlers[msg.cmd];
         if (!h) return fail(msg.id, 'UNKNOWN_COMMAND', `Comando desconhecido: ${msg.cmd}`);
         // handlers podem ser síncronos ou async; erros esperados são lançados como [code, message]
-        try { ok(msg.id, await h(msg.args ?? {})); }
+        try {
+          checkOperation();
+          ok(msg.id, await h(msg.args ?? {}, checkOperation));
+        }
         catch (e) { Array.isArray(e) ? fail(msg.id, e[0], e[1]) : fail(msg.id, 'INTERNAL', String(e)); }
       }, latencyMs);
     },

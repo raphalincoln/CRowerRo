@@ -1,10 +1,12 @@
+import { SKILL_TARGETS } from '../core/monsterStrategy.js';
+
 const toggled = value => value ? 'Ativado' : 'Desativado';
 const keyName = value => 'F' + (value + 1);
 const percent = value => value + '%';
 const seconds = value => value + (value === 1 ? ' segundo' : ' segundos');
 const actions = { attack: 'Atacar', ignore: 'Ignorar', strategy: 'Estratégia', skill: 'Habilidade' };
 const describeSteps = steps => steps.map(step =>
-  (step.type === 'attack' ? 'Ataque normal' : keyName(step.slot)) + ' ×' + step.repeat
+  (step.type === 'attack' ? 'Ataque normal' : keyName(step.slot) + ' · ' + SKILL_TARGETS[step.target ?? 'none']) + ' ×' + step.repeat
 ).join(' → ');
 
 const groups = [
@@ -52,10 +54,11 @@ export function pendingRows(changes, monsters = {}) {
       const [after, newIndex] = saved.get(id) ?? [];
       const label = 'Atalhos periódicos · Atalho ' + ((newIndex ?? oldIndex) + 1);
       if (!before || !after) {
-        const describe = rule => rule && [keyName(rule.slot), rule.intervalMs + ' ms', toggled(rule.enabled)].join(' · ');
+        const describe = rule => rule && [keyName(rule.slot), SKILL_TARGETS[rule.target ?? 'none'], rule.intervalMs + ' ms', toggled(rule.enabled)].join(' · ');
         compare(label, describe(before), describe(after));
       } else {
         compare(label + ' · Tecla', before.slot, after.slot, keyName);
+        compare(label + ' · Alvo', before.target ?? 'none', after.target ?? 'none', target => SKILL_TARGETS[target]);
         compare(label + ' · Intervalo', before.intervalMs, after.intervalMs, value => value + ' ms');
         compare(label + ' · Estado', before.enabled, after.enabled, toggled);
       }
@@ -118,7 +121,7 @@ export function mountPendingSettings(button, dialog, load) {
       const changes = await load();
       if (changes['map-rules'] && !catalog) {
         try {
-          const response = await fetch('/data/world.json');
+          const response = await fetch(new URL('../../data/world.json', import.meta.url));
           if (response.ok) catalog = (await response.json()).monsters;
         } catch {
           // Codes still identify the affected rules if the catalog cannot load.

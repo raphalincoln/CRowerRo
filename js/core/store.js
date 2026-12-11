@@ -5,7 +5,7 @@
  *
  * - Eventos do core: "system:state", "agent:status_update", "character:status", "agent:action_completed",
  *   "world:nodes", "strategy:applied" (+ "log:entry", que o reducer ignora: é só stream).
- * - "snapshot": substitui o estado inteiro (handshake ou ressincronização após gap).
+ * - "snapshot": reconcilia o estado do handshake ou da ressincronização após gap.
  * - "ui:*": eventos locais (comando otimista pendente / falhou / concluído).
  *
  * Atualizações são imutáveis por fatia: componentes comparam por referência
@@ -28,10 +28,32 @@ export function createInitialState() {
   };
 }
 
-function hydrate(snap) {
+// Eventos e snapshots contêm valores JSON. Reutilizar os ramos iguais permite
+// aos componentes comparar referências mesmo após desserializar outro snapshot.
+function shareJson(previous, next) {
+  if (Object.is(previous, next)) return previous;
+  if (!previous || !next || typeof previous !== 'object' || typeof next !== 'object'
+      || Array.isArray(previous) !== Array.isArray(next)) return next;
+  if (Array.isArray(next)) {
+    const items = next.map((value, index) => shareJson(previous[index], value));
+    return items.length === previous.length && items.every((value, index) => Object.is(value, previous[index]))
+      ? previous : items;
+  }
+  const entries = Object.entries(next).map(([key, value]) => [key, shareJson(previous[key], value)]);
+  return entries.length === Object.keys(previous).length
+    && entries.every(([key, value]) => Object.hasOwn(previous, key) && Object.is(value, previous[key]))
+    ? previous : Object.fromEntries(entries);
+}
+
+function updateSlice(state, key, next) {
+  const shared = shareJson(state[key], next);
+  return Object.is(state[key], shared) ? state : { ...state, [key]: shared };
+}
+
+function hydrate(previous, snap) {
   const base = createInitialState();
-  return {
-    system: { ...base.system, ...snap.system, pending: null },
+  return shareJson(previous, {
+    system: { ...base.system, since: previous.system.since, ...snap.system, pending: null },
     agent: { ...base.agent, ...snap.agent },
     character: snap.character ?? null,
     actions: (snap.actions ?? []).slice(-MAX_ACTIONS),
@@ -39,7 +61,7 @@ function hydrate(snap) {
     world: { ...base.world, ...snap.world },
     strategy: { ...base.strategy, ...snap.strategy },
     monsterRules: snap.monsterRules ?? {},
-  };
+  });
 }
 
 export function reduce(state, evt) {
@@ -47,18 +69,18 @@ export function reduce(state, evt) {
 
   switch (type) {
     case 'snapshot':
-      return hydrate(data);
+      return hydrate(state, data);
 
     case 'system:state':
       if (!STATES.includes(data.state)) return state;
-      return { ...state, system: { state: data.state, reason: data.reason ?? null, since: ts, pending: null } };
+      return updateSlice(state, 'system', { state: data.state, reason: data.reason ?? null, since: ts, pending: null });
 
     case 'agent:status_update':
-      return { ...state, agent: { ...state.agent, ...data } };
+      return updateSlice(state, 'agent', { ...state.agent, ...data });
 
     case 'character:status':
       // merge parcial: o core pode mandar só os campos que mudaram
-      return { ...state, character: { ...state.character, ...data, ts } };
+      return updateSlice(state, 'character', { ...state.character, ...data, ts });
 
     case 'agent:action_completed': {
       if (data.primary === false) {
@@ -75,19 +97,19 @@ export function reduce(state, evt) {
     }
 
     case 'world:nodes':
-      return { ...state, world: { nodes: data.nodes ?? [], ts } };
+      return updateSlice(state, 'world', { nodes: data.nodes ?? [], ts });
 
     case 'strategy:applied':
-      return { ...state, strategy: { applied: data.config, revision: data.revision ?? state.strategy.revision + 1 } };
+      return updateSlice(state, 'strategy', { applied: data.config, revision: data.revision ?? state.strategy.revision + 1 });
 
     case 'monsters:applied':
-      return {
-        ...state,
-        monsterRules: { ...state.monsterRules, [data.map]: { rules: data.rules, revision: data.revision } },
-      };
+      return updateSlice(state, 'monsterRules', {
+        ...state.monsterRules,
+        [data.map]: { rules: data.rules, revision: data.revision },
+      });
 
     case 'ui:command_pending':
-      return { ...state, system: { ...state.system, pending: data.cmd } };
+      return updateSlice(state, 'system', { ...state.system, pending: data.cmd });
 
     case 'ui:command_failed':
     case 'ui:command_settled':

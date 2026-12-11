@@ -1,7 +1,34 @@
-use serde_json::{Value, json};
+use serde_json::{json, Value};
+use sqlx::{
+    mysql::{MySqlConnectOptions, MySqlPoolOptions},
+    Executor, MySqlPool, Row,
+};
 use std::fmt::Write;
-use std::{path::PathBuf, time::Duration};
-use tokio::{process::Command, time::timeout};
+use std::{path::PathBuf, sync::OnceLock, time::Duration};
+use tokio::{
+    sync::OnceCell,
+    time::{timeout_at, Instant},
+};
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Timeouts {
+    database_connect_seconds: u64,
+    database_ms: u64,
+    pub core_ms: u64,
+    pub bridge_ms: u64,
+}
+
+pub(crate) fn timeouts() -> &'static Timeouts {
+    static TIMEOUTS: OnceLock<Timeouts> = OnceLock::new();
+    TIMEOUTS.get_or_init(|| {
+        serde_json::from_str(include_str!("../../data/command-timeouts.json"))
+            .expect("Configuração de timeouts inválida")
+    })
+}
+
+const QUERY_TIMEOUT: &str = "Banco: a consulta excedeu o tempo de resposta.";
+const QUERY_FAILED: &str = "Banco: não foi possível consultar o MariaDB local. Confira o laboratório e o perfil de leitura.";
 
 const CHARACTER_QUERY: &str = "
 SELECT JSON_OBJECT(
@@ -21,13 +48,16 @@ SELECT JSON_OBJECT(
 ) FROM crowerro_profile_characters";
 
 pub struct Lab {
-    client: PathBuf,
     options: PathBuf,
+    pool: OnceCell<MySqlPool>,
 }
 
 impl Lab {
-    pub fn new(client: PathBuf, options: PathBuf) -> Self {
-        Self { client, options }
+    pub fn new(options: PathBuf) -> Self {
+        Self {
+            options,
+            pool: OnceCell::new(),
+        }
     }
 
     pub async fn character(&self) -> Result<Value, &'static str> {
@@ -59,14 +89,13 @@ impl Lab {
 
     pub async fn map_presence(&self, id: u64) -> Result<Option<String>, &'static str> {
         let output = self.query(&format!("SELECT live_map FROM crowerro_profile_characters WHERE char_id = {id} AND live_map IS NOT NULL")).await?;
-        let map = std::str::from_utf8(output.trim_ascii())
-            .map_err(|_| "Mapa inválido no laboratório.")?;
+        let map = output.trim_ascii();
         Ok((!map.is_empty()).then(|| map.to_owned()))
     }
 
     async fn read_character(&self, sql: &str) -> Result<Value, &'static str> {
         let output = self.query(sql).await?;
-        let mut character: Value = serde_json::from_slice(&output)
+        let mut character: Value = serde_json::from_str(&output)
             .map_err(|_| "O personagem de teste não foi encontrado no laboratório.")?;
         if character["classId"] == 0 {
             character["className"] = json!("Aprendiz");
@@ -78,43 +107,91 @@ impl Lab {
     pub async fn request_poring_trial(&self) -> Result<bool, &'static str> {
         let output = self.query("CALL crowerro_request_poring()").await?;
         match output.trim_ascii() {
-            b"queued" => Ok(true),
-            b"unavailable" => Ok(false),
+            "queued" => Ok(true),
+            "unavailable" => Ok(false),
             _ => Err("O laboratório retornou uma resposta inesperada."),
         }
     }
 
-    async fn query(&self, sql: &str) -> Result<Vec<u8>, &'static str> {
-        let mut options = std::ffi::OsString::from("--defaults-file=");
-        options.push(&self.options);
-        let mut command = Command::new(&self.client);
-        command
-            .arg(options)
-            .args([
-                "--batch",
-                "--raw",
-                "--skip-column-names",
-                "--default-character-set=utf8mb4",
-                "--connect-timeout=2",
-                "ragnarok",
-                "--execute",
-                sql,
-            ])
-            .kill_on_drop(true);
-        #[cfg(windows)]
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-
-        let output = timeout(Duration::from_secs(3), command.output())
+    async fn query(&self, sql: &str) -> Result<String, &'static str> {
+        let deadline = Instant::now() + Duration::from_millis(timeouts().database_ms);
+        let pool = self
+            .pool
+            .get_or_try_init(|| async {
+                let profile = tokio::fs::read_to_string(&self.options)
+                    .await
+                    .map_err(|_| "Banco: não foi possível ler o perfil crowerro-readonly.cnf.")?;
+                Ok::<_, &'static str>(
+                    MySqlPoolOptions::new()
+                        .max_connections(4)
+                        .acquire_timeout(Duration::from_secs(timeouts().database_connect_seconds))
+                        .connect_lazy_with(connect_options(&profile)?),
+                )
+            })
+            .await?;
+        let mut connection = timeout_at(deadline, pool.acquire())
             .await
-            .map_err(|_| "O banco do laboratório excedeu o tempo de resposta.")?
-            .map_err(|_| "O cliente do MariaDB não pôde ser iniciado.")?;
-        if !output.status.success() {
-            return Err(
-                "Não foi possível consultar o banco local. Confira o laboratório e o perfil de leitura.",
-            );
-        }
-        Ok(output.stdout)
+            .map_err(|_| QUERY_TIMEOUT)?
+            .map_err(|_| QUERY_FAILED)?;
+        // The original SQL is executed as text, including CALL and its final result.
+        let rows = match timeout_at(deadline, connection.fetch_all(sql)).await {
+            Ok(result) => result.map_err(|_| QUERY_FAILED)?,
+            Err(_) => {
+                connection.close_on_drop();
+                return Err(QUERY_TIMEOUT);
+            }
+        };
+        rows.iter()
+            .map(|row| row.try_get::<String, _>(0).map_err(|_| QUERY_FAILED))
+            .collect::<Result<Vec<_>, _>>()
+            .map(|rows| rows.join("\n"))
     }
+}
+
+fn connect_options(profile: &str) -> Result<MySqlConnectOptions, &'static str> {
+    const INVALID: &str = "Banco: perfil crowerro-readonly.cnf inválido.";
+    let mut client_section = false;
+    let (mut host, mut port, mut user, mut password) = (None, None, None, None);
+    for line in profile
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+    {
+        if line.starts_with('[') {
+            client_section = line.eq_ignore_ascii_case("[client]");
+            continue;
+        }
+        if !client_section || line.starts_with(['#', ';']) {
+            continue;
+        }
+        let Some((key, raw)) = line.split_once('=') else {
+            continue;
+        };
+        let raw = raw.trim();
+        let value = raw
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+            .or_else(|| {
+                raw.strip_prefix('\'')
+                    .and_then(|rest| rest.strip_suffix('\''))
+            })
+            .unwrap_or(raw);
+        match key.trim() {
+            "host" => host = Some(value),
+            "port" => port = Some(value.parse().map_err(|_| INVALID)?),
+            "user" => user = Some(value),
+            "password" => password = Some(value),
+            "protocol" if !value.eq_ignore_ascii_case("tcp") => return Err(INVALID),
+            _ => {}
+        }
+    }
+    Ok(MySqlConnectOptions::new()
+        .host(host.ok_or(INVALID)?)
+        .port(port.ok_or(INVALID)?)
+        .username(user.filter(|user| !user.is_empty()).ok_or(INVALID)?)
+        .password(password.ok_or(INVALID)?)
+        .database("ragnarok")
+        .charset("utf8mb4"))
 }
 
 fn sql_text(text: &str) -> String {
@@ -124,4 +201,34 @@ fn sql_text(text: &str) -> String {
     }
     value.push_str(" USING utf8mb4)");
     value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "precisa do MariaDB local e do perfil de leitura do laboratório"]
+    async fn reports_forced_database_delay() {
+        let root = std::env::var_os("CROWERRO_LAB_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../work/rathena-lab")
+            });
+        let lab = Lab::new(root.join("crowerro-readonly.cnf"));
+        let connection_id = "SELECT CAST(CONNECTION_ID() AS CHAR)";
+        let mut connections = std::collections::HashSet::new();
+        for _ in 0..12 {
+            connections.insert(lab.query(connection_id).await.unwrap());
+        }
+        assert!(connections.len() <= 4);
+        assert_eq!(lab.character().await.unwrap()["source"], "lab-saved");
+        println!("Doze consultas usaram {} conexões.", connections.len());
+        let start = std::time::Instant::now();
+        let error = lab.query("SELECT SLEEP(5)").await.unwrap_err();
+        println!("{} ms · {error}", start.elapsed().as_millis());
+        assert_eq!(error, "Banco: a consulta excedeu o tempo de resposta.");
+        assert_eq!(lab.query("SELECT 'ready'").await.unwrap(), "ready");
+        println!("O pool voltou a consultar após o timeout.");
+    }
 }

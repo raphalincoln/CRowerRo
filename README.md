@@ -2,6 +2,8 @@
 
 UI em Vanilla JS (ES modules), sem dependências e sem etapa de build. Todo o código que conhece o backend nativo fica em `js/core/CoreBridge.js`.
 
+Quando o Core Rust serve a Torre, o build incorpora os arquivos do frontend e gera uma versão única a partir do conteúdo. HTML, CSS, módulos e dados usam a mesma versão. Para servir uma alteração do frontend pelo Core, recompile o executável. O modo estático continua disponível para desenvolvimento.
+
 ## Rodar isolado (com mock)
 
 ES modules não carregam via `file://`, então sirva a pasta por HTTP:
@@ -38,11 +40,15 @@ Durante a caça, a extensão usa a coleta automática do Ragnarok Offline. Ao pa
 
 Se a Torre perder contato com o jogo, a tela de ação pode reconectar automaticamente quando o mesmo cliente voltar a informar sua posição. As opções **Reconectar automaticamente** e **Retomar a caça após reconectar** são salvas por perfil. A caça só é retomada se estava ativa antes da interrupção. Durante a perda da conexão, **Cancelar retomada da caça** registra a interrupção para esse perfil. **Reconectar ao jogo** também pode ser usado manualmente e mantém a caça desligada.
 
-Abra `http://127.0.0.1:5174/?consulta` para consultar o registro salvo da conta de teste sem abrir o cliente. **Atualizar consulta** carrega um novo snapshot. Os controles de sequência e a aplicação de regras ficam desabilitados nesse modo.
+Abra `http://127.0.0.1:5174/?consulta` para consultar o registro salvo da conta de teste sem abrir o cliente. O indicador **LABORATÓRIO · SSE** mostra que o Core está enviando as atualizações. Se a conexão SSE cair, aparece **LABORATÓRIO · HTTP** e a Torre consulta os eventos a cada três segundos até o stream voltar. **Atualizar consulta** força uma leitura manual. Os controles de sequência e a aplicação de regras ficam desabilitados nesse modo.
 
 O Controle de Monstros lista os mapas da configuração do laboratório consultada na inicialização do Core. A contagem vem do catálogo estático. Um mapa com zero indica ausência de monstros nesse catálogo.
 
-O host de desenvolvimento escuta somente no próprio PC. Ele usa o cliente MariaDB e o perfil `crowerro-readonly.cnf` do laboratório para ler a view `crowerro_character_snapshot`. Por padrão, procura o laboratório em `../work/rathena-lab` a partir da raiz do CRowerRo. Use a variável `CROWERRO_LAB_DIR` para indicar outra pasta. O perfil de leitura fica na pasta do laboratório.
+O host de desenvolvimento escuta somente no próprio PC. Ele mantém um pool de até quatro conexões MariaDB e usa o perfil `crowerro-readonly.cnf` do laboratório para ler a view `crowerro_character_snapshot`. Por padrão, procura o laboratório em `../work/rathena-lab` a partir da raiz do CRowerRo. Use a variável `CROWERRO_LAB_DIR` para indicar outra pasta. O perfil de leitura fica na pasta do laboratório.
+
+Cada etapa de habilidade e cada atalho periódico aceita **Sem alvo**, **Em mim** ou **No inimigo atual**. O atalho aponta para o slot F1–F9 da barra do jogo. Uma habilidade que exige clicar no chão precisa de outra forma de seleção. As mudanças são salvas por perfil e aplicadas após reiniciar a Torre e o jogo.
+
+Para preparar o cliente offline com suporte à seleção de alvo, aplique `tools/torre-offline/patch-skill-target.py` à árvore roBrowserLegacy já preparada para Ragnarok Offline. Recompile `Online.js` e gere também suas versões Brotli e gzip para que o servidor de arquivos entregue o mesmo código em todos os formatos.
 
 Para voltar à demonstração na mesma porta, abra `http://127.0.0.1:5174/?mock`.
 
@@ -142,14 +148,17 @@ Se `window.nativeCore` existir, o mock não é carregado.
 { "v":1, "kind":"event", "seq":1042, "ts":1733312345678, "type":"agent:status_update", "data":{...} }
 ```
 
-- `seq`: contador monotônico global (u64), começando em 1. A bridge descarta `seq <= último`. Se aparecer um buraco, ela chama `state.snapshot`.
+- `seq`: contador monotônico (u64) do fluxo da sessão. A bridge aguarda o snapshot do handshake antes de aplicar eventos e descarta sequências já cobertas. Se aparecer um buraco, ela pede um snapshot e verifica novamente os eventos recebidos durante a espera.
 - `ts`: epoch em **ms** (é o timestamp mostrado no console).
+- O laboratório entrega o mesmo evento JSON v1 via `GET /core/events?after=<seq>`, com `profileId` opcional. O ID SSE é o `seq` do evento. O Core retoma de `Last-Event-ID` ao reconectar e mantém `session.poll` como fallback.
+- Os comandos novos incluem `operationId` e `deadlineMs` dentro de `args`. O Core recusa a operação se o prazo passou ou se o cancelamento chegou antes dela. Se já estiver em andamento, `session.cancel` sinaliza a interrupção do trabalho que ainda aguarda no Core. Efeitos já concluídos permanecem.
 
 **Comandos que o core precisa implementar**
 
 | cmd | args | result |
 |---|---|---|
 | `session.hello` | `{ protocol: 1 }` | `{ protocol: 1, core: "nome/versão", snapshot: { seq, state } }` |
+| `session.cancel` | `{ operationId, deadlineMs }` da operação original | `{ status }`: `cancelled`, `requested`, `finished` ou `expired` |
 | `state.snapshot` | — | `{ seq, state }` |
 | `sequence.start` | — | qualquer (também retoma de `PAUSED`) |
 | `sequence.pause` / `sequence.stop` / `system.reset` | — | qualquer |

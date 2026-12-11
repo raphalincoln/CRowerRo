@@ -64,7 +64,7 @@ export class NavMap {
 
   /** Recebe o snapshot do mundo (state.world). Só atualiza alvos de interpolação. */
   setWorld(world) {
-    if (world === this.#lastWorld) return;
+    if (world.nodes === this.#lastWorld?.nodes) return;
     this.#lastWorld = world;
     const seen = new Set();
     let agents = 0, busy = 0;

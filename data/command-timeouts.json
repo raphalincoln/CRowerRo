@@ -1,0 +1,7 @@
+{
+  "databaseConnectSeconds": 2,
+  "databaseMs": 3000,
+  "coreMs": 3800,
+  "transportMs": 4500,
+  "bridgeMs": 5000
+}

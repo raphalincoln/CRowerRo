@@ -58,6 +58,7 @@ function connect(ticket, api) {
   let stopped = false;
   let heartbeat;
   let polling = false;
+  let requestHuntPoll;
   let profileId;
   let readingCharacter = false;
   let nextCharacterRead = 0;
@@ -67,6 +68,7 @@ function connect(ticket, api) {
   let leg = 0;
   let stepsOnLeg = 0;
   let fighting = null;
+  let strategyRun = null;
   const pickupSupported = api.groundItems?.supported() === true;
   const pendingDrops = [];
   let withoutMonsterSince = null;
@@ -74,6 +76,11 @@ function connect(ticket, api) {
   let teleportUntil = 0;
   let emptyCheckRunning = false;
   let huntActive = false;
+  let huntProgress;
+  const huntIdleMs = 15000;
+  const recoveryWalkMs = 4000;
+  const stalledRetryMs = 30000;
+  let lastHuntWarning = '';
   let portalEscape = null;
   // The target query can make the character chase monsters up to 12 cells away.
   const portalClearance = 14;
@@ -90,6 +97,10 @@ function connect(ticket, api) {
   const log = (source, message, severity = 'INFO') => {
     logQueue = logQueue.then(() => report('log', { source, message, severity }));
   };
+  function warnHunt(message) {
+    if (lastHuntWarning !== message) log('caça', message, 'WARN');
+    lastHuntWarning = message;
+  }
 
   async function readCharacter() {
     if (readingCharacter || performance.now() < nextCharacterRead) return;
@@ -143,6 +154,8 @@ function connect(ticket, api) {
   function stopHunt() {
     if (huntActive) api.server.command('@torrestop');
     huntActive = false;
+    strategyRun = null;
+    huntProgress = null;
     portalEscape = null;
     clearTimeout(periodicTimer);
     periodicShortcuts.clear();
@@ -161,7 +174,13 @@ function connect(ticket, api) {
         return;
       }
       if (api.input.state().canMove) {
-        api.actions.perform('shortcut', { index: due.slot });
+        const target = fighting?.id ?? api.snapshot().target?.id;
+        if (due.target === 'enemy' && !target) {
+          due.due = now + 200;
+          schedulePeriodic();
+          return;
+        }
+        useHuntShortcut(due, target);
         due.due = now + due.intervalMs;
         nextPeriodicDispatch = now + 25;
       } else {
@@ -179,7 +198,7 @@ function connect(ticket, api) {
       if (!rule.enabled) continue;
       enabled.add(rule.id);
       const current = periodicShortcuts.get(rule.id);
-      if (current?.slot !== rule.slot || current?.intervalMs !== rule.intervalMs) {
+      if (current?.slot !== rule.slot || current?.intervalMs !== rule.intervalMs || current?.target !== rule.target) {
         periodicShortcuts.set(rule.id, { ...rule, due: now + rule.intervalMs });
       }
     }
@@ -216,6 +235,7 @@ function connect(ticket, api) {
           log('coleta', `Pegou ${name} ×${amount}.`);
         }
       }
+      if (collections.size && huntActive) requestHuntPoll?.();
     });
     observer.observe(root, { childList: true, subtree: true });
     api.cleanup(() => observer.disconnect());
@@ -223,7 +243,14 @@ function connect(ticket, api) {
   api.components.current().forEach(observeChat);
   api.on('ui:append', observeChat, { replay: false });
   api.on('server:event', ({ command, text }) => {
-    if (command === 'torre_kill') log('derrota', `Derrotou ${text}.`);
+    if (command === 'torre_kill') {
+      log('derrota', `Derrotou ${text}.`);
+      if (huntActive) {
+        if (fighting) fighting.retryAt = 0;
+        strategyRun = null;
+        requestHuntPoll?.();
+      }
+    }
     if (command === 'torre_drop') log('drop', text);
     if (command === 'torre_pickup' && pickupSupported && huntActive && fighting?.position) {
       const [mob, item] = text.split(',').map(Number);
@@ -308,7 +335,58 @@ function connect(ticket, api) {
     }
   }
 
-  let warnedStrategy = false;
+  const targetNames = { none: 'Sem alvo', self: 'Em mim', enemy: 'No inimigo atual' };
+  const shortcutLogTimes = new Map();
+  function useHuntShortcut(rule, gid) {
+    const target = rule.target ?? 'none';
+    const accepted = rule.target == null
+      ? api.actions.perform('shortcut', { index: rule.slot })
+      : api.actions.perform('shortcut:target', { index: rule.slot, target, gid });
+    const key = `${rule.slot}:${target}`;
+    const now = performance.now();
+    if (accepted && rule.target != null && now - (shortcutLogTimes.get(key) ?? -Infinity) >= 2000) {
+      shortcutLogTimes.set(key, now);
+      log('caça', `Acionou F${rule.slot + 1} · ${targetNames[target]}.`);
+    }
+    return accepted;
+  }
+
+  async function runStrategy(target) {
+    const { strategy, loot } = target.rule;
+    if (!strategyRun || strategyRun.id !== target.id) {
+      strategyRun = { id: target.id, step: 0, count: 0, failures: 0, retryAt: 0 };
+    }
+    const run = strategyRun;
+    if (performance.now() < run.retryAt) return true;
+    const step = strategy?.steps?.[run.step];
+    if (!step) {
+      strategyRun = null;
+      return false;
+    }
+    const accepted = step.type === 'attack'
+      ? (await api.server.request('torreattack', String(target.id), { timeout: 2000 })).trim() === '1'
+      : useHuntShortcut(step, target.id);
+    if (!accepted) {
+      if (++run.failures === 3) {
+        log('caça', `A estratégia ${strategy.name} não conseguiu executar a etapa ${run.step + 1}. Tentará novamente em 8 segundos.`, 'WARN');
+        run.failures = 0;
+        run.retryAt = performance.now() + 8000;
+        return false;
+      }
+      return true;
+    }
+    run.failures = 0;
+    fighting = { id: target.id, type: target.type, position: target.position, loot };
+    if (++run.count >= step.repeat) {
+      run.count = 0;
+      run.step++;
+      if (run.step === strategy.steps.length) {
+        run.step = 0;
+        run.retryAt = performance.now() + 2000;
+      }
+    }
+    return true;
+  }
   let warnedPickup = false;
 
   function pickPendingDrop() {
@@ -323,7 +401,10 @@ function connect(ticket, api) {
         && item.seenAt >= drop.seenAfter
         && Math.hypot(item.position[0] - drop.position[0], item.position[1] - drop.position[1]) <= 4);
       if (drop.inFlight) {
-        if (!matches.some(item => item.id === drop.inFlight)) pendingDrops.shift();
+        if (!matches.some(item => item.id === drop.inFlight)) {
+          pendingDrops.shift();
+          continue;
+        }
       } else if (matches.length === 1 && api.groundItems.pick(matches[0].id)) {
         drop.inFlight = matches[0].id;
       } else if (matches.length > 1) {
@@ -354,13 +435,14 @@ function connect(ticket, api) {
       fighting.position = current.position;
       return true;
     }
-    const target = candidates.sort((a, b) => (a.rule?.priority ?? 3) - (b.rule?.priority ?? 3)
+    if (strategyRun && !candidates.some(candidate =>
+      candidate.id === strategyRun.id && candidate.rule?.action === 'strategy')) strategyRun = null;
+    const target = candidates.find(candidate => candidate.id === strategyRun?.id && candidate.rule?.action === 'strategy')
+      ?? candidates.sort((a, b) => (a.rule?.priority ?? 3) - (b.rule?.priority ?? 3)
       || a.distance - b.distance)[0];
     if (!target) return false;
     if (target.rule?.action === 'strategy') {
-      if (!warnedStrategy) log('combate', 'A estratégia requer suporte a atalhos sobre o alvo.', 'WARN');
-      warnedStrategy = true;
-      return true;
+      return runStrategy(target);
     }
     if (!pickupSupported && !warnedPickup) {
       log('coleta', 'Este cliente ainda não expõe a coleta por item. Os drops ficam no chão.', 'WARN');
@@ -371,7 +453,7 @@ function connect(ticket, api) {
       fighting = { id: target.id, type: target.type, position: target.position, loot: target.rule?.loot,
         rule: JSON.stringify(target.rule), retryAt: performance.now() + 4000 };
     }
-    return true;
+    return accepted.trim() === '1';
   }
 
   function avoidPortals(areas, canMove) {
@@ -416,13 +498,23 @@ function connect(ticket, api) {
 
   async function hunt(rule, mapRules, portalAreas) {
     const { input, target } = api.snapshot();
-    if (avoidPortals(portalAreas, input?.canMove) || !input?.canMove) return;
+    if (!input?.canMove) {
+      warnHunt('Caça aguardando o cliente liberar o movimento do personagem.');
+      return;
+    }
+    if (avoidPortals(portalAreas, input.canMove)) return;
     const now = performance.now();
     if (teleportUntil > now) return;
     if (pickupSupported && pickPendingDrop()) return;
     if (mapRules) {
-      if (await huntByMapRules(mapRules)) {
-        withoutMonsterSince = null;
+      try {
+        if (await huntByMapRules(mapRules)) {
+          withoutMonsterSince = null;
+          lastHuntWarning = '';
+          return;
+        }
+      } catch {
+        warnHunt('Caça aguardando a resposta do servidor à lista de alvos do mapa.');
         return;
       }
     } else if (fighting && target?.id === fighting.id && target.hp !== 0 && now < fighting.retryAt) {
@@ -438,11 +530,92 @@ function connect(ticket, api) {
     fighting = null;
     if (await tryEmptyShortcut(rule) || stopped || !huntActive) return;
     const moved = await walk(route[leg], false);
+    if (moved) {
+      const [x, y] = position();
+      log('mapa', `Andou para (${x}, ${y}) procurando monstros.`);
+      lastHuntWarning = '';
+    }
     stepsOnLeg += 1;
     if (!moved || stepsOnLeg >= 3) {
       leg = (leg + 1) % route.length;
       stepsOnLeg = 0;
     }
+    if (!moved && huntActive && !stopped) {
+      findHuntWalk(position(), portalAreas, [8, 4], leg);
+    }
+  }
+
+  function findHuntWalk(cell, portalAreas, distances, directionOffset, previousCell) {
+    if (!cell) return null;
+    const [x, y] = cell;
+    for (const distance of distances) {
+      for (let index = 0; index < portalDirections.length; index++) {
+        const [dx, dy] = portalDirections[(index + directionOffset) % portalDirections.length];
+        const next = [x + dx * distance, y + dy * distance];
+        if (previousCell && Math.max(Math.abs(next[0] - previousCell[0]), Math.abs(next[1] - previousCell[1])) <= 4) continue;
+        const nearPortal = portalAreas.some(([px, py, rx, ry]) => {
+          const clearance = ([cx, cy]) => Math.max(Math.abs(cx - px) - rx, Math.abs(cy - py) - ry);
+          if (clearance(next) <= 4) return true;
+          if (clearance(cell) <= 4 && (x - px) * dx + (y - py) * dy >= 0) return false;
+          return px >= Math.min(x, next[0]) - rx - 4 && px <= Math.max(x, next[0]) + rx + 4
+            && py >= Math.min(y, next[1]) - ry - 4 && py <= Math.max(y, next[1]) + ry + 4;
+        });
+        if (!nearPortal && api.navigation?.walkTo(...next)) return next;
+      }
+    }
+    return null;
+  }
+
+  function recoverStalledHunt(portalAreas) {
+    const cell = position();
+    if (!cell) return false;
+    const now = performance.now();
+    const current = cell.join(',');
+    huntProgress ??= { cell: current, at: now, attempts: 0, walkingUntil: 0, stuck: false };
+    const progress = huntProgress;
+    if (current !== progress.cell) {
+      progress.cell = current;
+      if (!progress.walkingUntil) {
+        progress.at = now;
+        progress.attempts = 0;
+        progress.stuck = false;
+      }
+    }
+    if (progress.stuck) {
+      if (now < progress.retryAt) return true;
+      progress.attempts = 0;
+      progress.stuck = false;
+      log('caça', 'Tentando retomar a caça após a pausa de recuperação.');
+    }
+    if (now < progress.walkingUntil) return true;
+    if (progress.walkingUntil) {
+      progress.walkingUntil = 0;
+      progress.at = now;
+    }
+    if (now - progress.at < huntIdleMs) return false;
+    if (progress.attempts >= 2) {
+      progress.stuck = true;
+      progress.retryAt = now + stalledRetryMs;
+      clearTimeout(periodicTimer);
+      log('caça', 'Caça travada: sem movimento ou ataques após duas tentativas de recuperação.', 'WARN');
+      return true;
+    }
+    progress.attempts++;
+    progress.walkingUntil = now + recoveryWalkMs;
+    fighting = null;
+    pendingDrops.length = 0;
+    withoutMonsterSince = null;
+    api.server.command('@torrestop');
+    const distances = progress.attempts === 1 ? [8, 4] : [18, 12, 8];
+    const previousCell = progress.recoveryOrigin;
+    progress.recoveryOrigin = cell;
+    const next = findHuntWalk(cell, portalAreas, distances, leg + progress.attempts - 1, previousCell);
+    if (next) {
+      log('caça', `Sem progresso. Tentativa ${progress.attempts}/2: movendo para (${next.join(', ')}).`, 'WARN');
+      return true;
+    }
+    log('caça', `Sem progresso. Tentativa ${progress.attempts}/2: o cliente não aceitou uma célula próxima.`, 'WARN');
+    return true;
   }
   const fail = () => {
     if (stopped) return;
@@ -499,23 +672,43 @@ function connect(ticket, api) {
     clearTimeout(timeout);
     release();
     clearInterval(heartbeat);
+    requestHuntPoll?.cancel();
     clearInterval(healingTimer);
     clearTimeout(periodicTimer);
     periodicShortcuts.clear();
     healingRule = null;
     healAttempt = null;
     fighting = null;
+    strategyRun = null;
     pendingDrops.length = 0;
     withoutMonsterSince = null;
     teleportUntil = 0;
     leg = 0;
     stepsOnLeg = 0;
     portalEscape = null;
+    huntProgress = null;
+    let wakeTimer;
+    let wakePending = false;
+    function queueHuntPoll() {
+      wakePending = true;
+      if (polling || wakeTimer) return;
+      // Drop and kill messages arrive separately. Collect them before choosing another target.
+      wakeTimer = setTimeout(() => {
+        wakeTimer = null;
+        if (requestHuntPoll === queueHuntPoll && huntActive && !stopped) void poll();
+      }, 60);
+    }
+    queueHuntPoll.cancel = () => clearTimeout(wakeTimer);
+    requestHuntPoll = queueHuntPoll;
     async function poll() {
-      if (polling || stopped) return;
+      if (polling || stopped || requestHuntPoll !== queueHuntPoll) return;
       polling = true;
+      wakePending = false;
       try {
-        const response = await exchange('map', { profileId, map: name, position: position() });
+        const response = await exchange('map', {
+          profileId, map: name, position: position(), huntStuck: huntProgress?.stuck === true,
+        });
+        if (requestHuntPoll !== queueHuntPoll) return;
         if (!response.ok || stopped) {
           healingRule = null;
           stopHunt();
@@ -525,7 +718,7 @@ function connect(ticket, api) {
         const command = await response.json();
         if (command.hunt === true) {
           huntActive = true;
-          updatePeriodic(command.periodicShortcuts ?? []);
+          if (!huntProgress?.stuck) updatePeriodic(command.periodicShortcuts ?? []);
         } else stopHunt();
         if (Number.isInteger(command.townShortcut)) {
           const slot = command.townShortcut;
@@ -569,7 +762,8 @@ function connect(ticket, api) {
           fighting = null;
           withoutMonsterSince = null;
         }
-        if (huntActive && !command.walk && !command.attack && !stopped) {
+        if (huntActive && !command.walk && !command.attack && !stopped
+            && !recoverStalledHunt(command.portalAreas ?? [])) {
           await hunt(command.emptyShortcut, rules, command.portalAreas ?? []);
         }
       } catch {
@@ -578,6 +772,9 @@ function connect(ticket, api) {
         teleportUntil = 0;
       } finally {
         polling = false;
+        if (wakePending && huntActive && !stopped && requestHuntPoll === queueHuntPoll) {
+          queueHuntPoll();
+        }
       }
     }
     poll();
@@ -591,6 +788,7 @@ function connect(ticket, api) {
     if (stopped) return;
     const { player, target } = api.snapshot();
     if (hit.own) {
+      huntProgress = null;
       if (fighting?.id === hit.target) fighting.retryAt = performance.now() + 4000;
       report('damage', { amount: hit.amount });
       const name = target?.id === hit.target && target.name ? target.name : `alvo #${hit.target}`;
@@ -607,6 +805,8 @@ function connect(ticket, api) {
     stopped = true;
     clearTimeout(timeout);
     clearInterval(heartbeat);
+    requestHuntPoll?.cancel();
+    requestHuntPoll = null;
     clearInterval(healingTimer);
     movement.dispose();
     release();

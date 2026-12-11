@@ -1,8 +1,12 @@
+mod event_stream;
 mod lab;
 mod maps;
+mod observation;
 mod offline;
+mod operations;
 mod profiles;
 mod test_server;
+mod ui_assets;
 
 use axum::{
     Json, Router,
@@ -17,10 +21,10 @@ use profiles::{Profile, Profiles};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     env,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 use test_server::TestServer;
@@ -30,6 +34,7 @@ const ADDRESS: &str = "127.0.0.1:5174";
 const CAPABILITIES: &str = "lab-saved";
 const INDEX: &str = include_str!("../../index.html");
 const CATALOG: &str = include_str!("../../data/world.json");
+type ObservationStream = Arc<tokio::sync::Mutex<observation::Observation>>;
 
 struct App {
     lab: Lab,
@@ -39,6 +44,8 @@ struct App {
     world: Value,
     maps: Option<BTreeSet<String>>,
     portals: maps::Portals,
+    observations: Mutex<HashMap<Option<String>, ObservationStream>>,
+    operations: operations::Operations,
 }
 
 #[derive(Deserialize)]
@@ -67,30 +74,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let maps = maps::configured_maps(&server).ok();
     let portals = maps.as_ref().and_then(|maps| maps::Portals::load(&server, maps).ok()).unwrap_or_default();
     let app = Arc::new(App {
-        lab: Lab::new(
-            lab_path.join("mariadb-11.4.14-winx64/bin/mariadb.exe"),
-            lab_path.join("crowerro-readonly.cnf"),
-        ),
+        lab: Lab::new(lab_path.join("crowerro-readonly.cnf")),
         offline: offline::Offline::new(profiles_path.join("conexoes-offline")),
         profiles: Profiles::new(profiles_path, lab_path.join("client-goro")),
         test_server: TestServer::default(),
         world: serde_json::from_str(CATALOG)?,
         maps,
         portals,
+        observations: Mutex::default(),
+        operations: operations::Operations::default(),
     });
 
     let router = Router::new()
         .route("/", get(index))
         .route("/core/command", post(command))
+        .route("/core/events", get(event_stream::events))
         .route("/core/offline", post(offline::game))
         .route("/core/terrain/{map}", get(terrain))
+        .route("/build/{version}/{*path}", get(ui_assets::asset))
         .nest_service("/css", ServeDir::new(root.join("css")))
         .nest_service("/js", ServeDir::new(root.join("js")))
         .nest_service("/data", ServeDir::new(root.join("data")))
         .layer(DefaultBodyLimit::max(8192))
         .layer(middleware::from_fn(local_only))
-        .with_state(app);
+        .with_state(app.clone());
     let listener = tokio::net::TcpListener::bind(ADDRESS).await?;
+    tokio::spawn(event_stream::sample(app));
     println!("Torre de Controle · laboratório local · http://{ADDRESS}/");
     axum::serve(listener, router).await?;
     Ok(())
@@ -124,12 +133,16 @@ async fn terrain(Path(map): Path<String>) -> Response {
     }
 }
 
-async fn index() -> Html<String> {
-    Html(INDEX.replacen(
+async fn index() -> impl IntoResponse {
+    let prefix = format!("/build/{}/", ui_assets::VERSION);
+    let html = INDEX.replacen(
         "<head>",
         "<head>\n  <meta name=\"crowerro-host\" content=\"lab\" />",
         1,
-    ))
+    )
+    .replacen("href=\"css/", &format!("href=\"{prefix}css/"), 1)
+    .replacen("src=\"js/", &format!("src=\"{prefix}js/"), 1);
+    ([(header::CACHE_CONTROL, "no-cache")], Html(html))
 }
 
 async fn local_only(request: Request, next: Next) -> Result<Response, StatusCode> {
@@ -151,7 +164,7 @@ async fn local_only(request: Request, next: Next) -> Result<Response, StatusCode
 async fn command(State(app): State<Arc<App>>, Json(message): Json<Command>) -> Json<Value> {
     let id = message.id;
     let result = if message.v == 1 && message.kind == "command" {
-        dispatch(&app, message).await
+        execute(&app, &message).await
     } else {
         Err(("PROTOCOL", "O host do laboratório usa o protocolo JSON v1."))
     };
@@ -163,10 +176,26 @@ async fn command(State(app): State<Arc<App>>, Json(message): Json<Command>) -> J
     })
 }
 
-async fn dispatch(app: &App, message: Command) -> Result<Value, (&'static str, &'static str)> {
+async fn execute(app: &App, message: &Command) -> Result<Value, (&'static str, &'static str)> {
+    let operation = operations::Operation::read(&message.args)?;
+    if message.cmd == "session.cancel" {
+        let operation = operation.ok_or(("INVALID_ARGUMENT", "Informe a operação a cancelar."))?;
+        return Ok(json!({"status": app.operations.cancel(operation)}));
+    }
+    let work = async {
+        tokio::time::timeout(std::time::Duration::from_millis(lab::timeouts().core_ms), dispatch(app, message))
+            .await.unwrap_or(Err(("CORE_TIMEOUT", "Core: o comando excedeu o tempo de processamento.")))
+    };
+    match operation {
+        Some(operation) => app.operations.run(operation, work).await,
+        None => work.await,
+    }
+}
+
+async fn dispatch(app: &App, message: &Command) -> Result<Value, (&'static str, &'static str)> {
     let test_session = message.args["testSession"].as_str();
     if message.cmd.starts_with("test.") || test_session.is_some() {
-        return dispatch_test(&app.test_server, &message, test_session);
+        return dispatch_test(&app.test_server, message, test_session);
     }
     let profile_id = message.args["profileId"].as_str();
     match message.cmd.as_str() {
@@ -259,7 +288,7 @@ async fn dispatch(app: &App, message: Command) -> Result<Value, (&'static str, &
         "offline.hunt" => app.offline.hunt(required_profile(profile_id)?, &message.args["enabled"], &app.portals),
         "profiles.list" => app.profiles.list(),
         "profiles.create" => {
-            let profile: Profile = serde_json::from_value(message.args)
+            let profile = Profile::deserialize(&message.args)
                 .map_err(|_| ("INVALID_ARGUMENT", "Perfil inválido."))?;
             app.profiles.create(profile)
         }
@@ -279,6 +308,10 @@ async fn dispatch(app: &App, message: Command) -> Result<Value, (&'static str, &
         })),
         "session.hello" => Err(("PROTOCOL", "Informe a versão 1 no handshake.")),
         "state.snapshot" => snapshot(app, profile_id).await,
+        "session.poll" => {
+            let after = message.args["after"].as_u64().ok_or(("INVALID_ARGUMENT", "Informe a última sequência recebida."))?;
+            observe(app, profile_id, Some(after)).await
+        }
         "lab.poringTrial" => {
             let queued = app
                 .lab
@@ -378,28 +411,93 @@ fn required_profile(profile: Option<&str>) -> Result<&str, (&'static str, &'stat
     profile.ok_or(("INVALID_ARGUMENT", "Escolha um perfil."))
 }
 
+#[cfg(test)]
+fn test_app(lab: Lab) -> Arc<App> {
+    Arc::new(App {
+        lab,
+        profiles: Profiles::new(PathBuf::new(), PathBuf::new()),
+        offline: offline::Offline::new(PathBuf::new()),
+        test_server: TestServer::default(),
+        world: Value::Null,
+        maps: None,
+        portals: maps::Portals::default(),
+        observations: Mutex::default(),
+        operations: operations::Operations::default(),
+    })
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn cancelled_attack_preserves_test_server_state() {
+    let app = test_app(Lab::new(PathBuf::new()));
+    let fixture = app.test_server.fixture();
+    let login = app.test_server.login(&fixture).unwrap();
+    let session = login["sessionId"].as_str().unwrap();
+    app.test_server.pin(session, &fixture).unwrap();
+    app.test_server.character(session, &json!({"mode":"slot","character":1})).unwrap();
+    app.test_server.enter_map(session).unwrap();
+
+    let issue = |id, cmd: &str, args| command(State(app.clone()), Json(Command {
+        v: 1, kind: "command".into(), id, cmd: cmd.into(), args,
+    }));
+    let deadline = now_ms() + 2000;
+    let operation = "01234567-0123-0123-0123-0123456789ab";
+    let Json(cancel) = issue(1, "session.cancel", json!({
+        "operationId": operation, "deadlineMs": deadline,
+    })).await;
+    assert_eq!(cancel["result"]["status"], "cancelled");
+    let Json(attack) = issue(2, "test.attack", json!({
+        "testSession": session, "operationId": operation, "deadlineMs": deadline,
+    })).await;
+    assert_eq!(attack["error"]["code"], "CANCELLED");
+    let Json(hello) = issue(3, "session.hello", json!({"testSession": session, "protocol":1})).await;
+    assert_eq!(hello["result"]["snapshot"]["state"]["combat"]["hp"], 24);
+    let Json(attack) = issue(4, "test.attack", json!({"testSession":session})).await;
+    assert_eq!(attack["result"]["snapshot"]["state"]["combat"]["hp"], 16);
+}
+
 async fn snapshot(
     app: &App,
     profile_id: Option<&str>,
 ) -> Result<Value, (&'static str, &'static str)> {
-    let mut character = if let Some(id) = profile_id {
-        app.profiles.character(&app.lab, id).await?
-    } else {
-        app.lab
-            .character()
-            .await
-            .map_err(|message| ("LAB_UNAVAILABLE", message))?
-    };
-    let now = SystemTime::now()
+    observe(app, profile_id, None).await
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_millis() as u64;
-    character["ts"] = json!(now);
-    Ok(json!({
-        "seq": 0,
-        "state": {
-            "system": { "state": "IDLE", "reason": "Consulta ao personagem salvo", "since": now },
-            "character": character
-        }
-    }))
+        .as_millis() as u64
+}
+
+async fn observe(
+    app: &App, profile_id: Option<&str>, after: Option<u64>,
+) -> Result<Value, (&'static str, &'static str)> {
+    if let Some(id) = profile_id { app.profiles.read(id)?; }
+    let stream = app.observation(profile_id)?;
+    let mut stream = stream.lock().await;
+    let result = app.refresh_observation(profile_id, &mut stream).await;
+    if let Some(after) = after {
+        let error = result.err().map(|(code, message)| json!({"code":code,"message":message}));
+        return Ok(json!({"events":stream.events_after(after),"error":error}));
+    }
+    result.map(|_| stream.snapshot())
+}
+
+impl App {
+    fn observation(&self, id: Option<&str>) -> Result<ObservationStream, (&'static str, &'static str)> {
+        Ok(self.observations.lock().map_err(|_| ("CORE_UNAVAILABLE", "Core: registro de eventos indisponível."))?
+            .entry(id.map(str::to_owned))
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(observation::Observation::new(now_ms()))))
+            .clone())
+    }
+
+    async fn refresh_observation(&self, id: Option<&str>, stream: &mut observation::Observation) -> Result<Value, (&'static str, &'static str)> {
+        let result = match id {
+            Some(id) => self.profiles.character(&self.lab, id).await,
+            None => self.lab.character().await.map_err(|message| ("LAB_UNAVAILABLE", message)),
+        };
+        stream.observe(&result, now_ms());
+        result
+    }
 }

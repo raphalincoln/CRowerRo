@@ -122,13 +122,18 @@ fn hunting_portal(map: &str) -> Option<[u16; 2]> {
     }
 }
 
+fn valid_skill_target(target: &Value) -> bool {
+    target.is_null() || matches!(target.as_str(), Some("none" | "self" | "enemy"))
+}
+
 fn valid_strategy(strategy: &Value) -> bool {
     strategy["name"].as_str().is_some_and(|name| !name.trim().is_empty())
         && strategy["steps"].as_array().is_some_and(|steps| {
             !steps.is_empty() && steps.iter().all(|step| {
                 step["repeat"].as_u64().is_some_and(|repeat| repeat > 0)
                     && (step["type"] == "attack"
-                        || (step["type"] == "skill" && step["slot"].as_u64().is_some_and(|slot| slot < 9)))
+                        || (step["type"] == "skill" && step["slot"].as_u64().is_some_and(|slot| slot < 9)
+                            && valid_skill_target(&step["target"])))
             })
         })
 }
@@ -373,6 +378,7 @@ impl Offline {
                     && rule["slot"].as_u64().is_some_and(|slot| slot < 9)
                     && rule["intervalMs"].as_u64().is_some_and(|ms| (1..=2_147_483_647).contains(&ms))
                     && rule["enabled"].is_boolean()
+                    && valid_skill_target(&rule["target"])
             }));
             if !valid {
                 return Err(("INVALID_ARGUMENT", "Informe uma tecla de F1 a F9 e um intervalo positivo em ms por regra."));
@@ -1025,7 +1031,8 @@ fn exchange(offline: &Offline, body: &str, desktop: bool, portals: &crate::maps:
             launch.updated = Instant::now();
             let character = launch.state.get("character").cloned();
             launch.state = json!({"state": "in_map", "map": message["map"],
-                "position": message["position"], "character": character});
+                "position": message["position"], "character": character,
+                "huntStuck": launch.hunting && message["huntStuck"] == true});
             let walk = launch
                 .movement
                 .as_mut()
@@ -1270,7 +1277,7 @@ fn exchange(offline: &Offline, body: &str, desktop: bool, portals: &crate::maps:
             return StatusCode::NO_CONTENT.into_response();
         }
         Some("log") => {
-            let Some(source @ ("combate" | "derrota" | "drop" | "coleta" | "cura" | "caça")) =
+            let Some(source @ ("combate" | "derrota" | "drop" | "coleta" | "cura" | "caça" | "mapa")) =
                 message["source"].as_str()
             else {
                 return StatusCode::BAD_REQUEST.into_response();
@@ -1425,6 +1432,30 @@ mod tests {
 
         offline.hunt_destination(id, Some(&Value::Null)).unwrap();
         assert_eq!(offline.hunt_destination(id, None).unwrap(), Value::Null);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn skill_targets_are_saved_per_profile() {
+        let root = std::env::temp_dir().join(format!("crowerro-skill-targets-{}-{}", std::process::id(), now_ms()));
+        let tower = Offline::new(root.clone());
+        let strategy = json!([{"name":"Teste","steps":[
+            {"type":"skill","slot":0,"repeat":1},
+            {"type":"skill","slot":1,"repeat":1,"target":"none"},
+            {"type":"skill","slot":2,"repeat":1,"target":"self"},
+            {"type":"skill","slot":3,"repeat":2,"target":"enemy"}
+        ]}]);
+        let periodic = json!([{"id":"one","slot":0,"enabled":true,"intervalMs":500,"target":"enemy"}]);
+        tower.strategies("1", Some(&strategy)).unwrap();
+        tower.periodic_shortcuts("1", Some(&periodic)).unwrap();
+        assert_eq!(tower.strategies("1", None).unwrap(), strategy);
+        assert_eq!(tower.periodic_shortcuts("1", None).unwrap(), periodic);
+        assert_eq!(tower.strategies("2", None).unwrap(), json!([]));
+        assert_eq!(tower.periodic_shortcuts("2", None).unwrap(), json!([]));
+        assert_eq!(tower.pending_settings("1").unwrap()["strategies"]["saved"], strategy);
+        assert!(tower.periodic_shortcuts("1", Some(&json!([
+            {"id":"one","slot":0,"enabled":true,"intervalMs":500,"target":"ground"}
+        ]))).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 
