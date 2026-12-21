@@ -10,6 +10,10 @@ const describeSteps = steps => steps.map(step =>
 ).join(' → ');
 
 const groups = [
+  ['death-recovery', 'Ao morrer', [
+    ['automatic', 'Ação', value => value ? 'Voltar e retomar' : 'Parar a caça', false],
+    ['minHp', 'HP mínimo', percent, 80],
+  ]],
   ['cura', 'Cura por atalho', [
     ['enabled', 'Cura automática', toggled], ['threshold', 'Limite de HP', percent], ['slot', 'Atalho', keyName],
   ]],

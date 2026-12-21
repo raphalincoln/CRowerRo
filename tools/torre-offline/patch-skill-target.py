@@ -4,7 +4,21 @@ import argparse
 from pathlib import Path
 
 
-BRIDGE_ACTION = """    if (name === 'shortcut:target') {
+BRIDGE_ACTION = """    if (name === 'shortcut:verify-emergency' || name === 'shortcut:emergency') {
+        const index = value?.index;
+        if (!Number.isInteger(index) || index < 0 || index > 8) return false;
+        const shortcuts = component('ShortCut');
+        const slot = shortcuts?.getList()?.[index];
+        const butterflyWing = 602;
+        const hasWing = component('Inventory')?.list?.some(item =>
+            item?.ITID === butterflyWing && (item.count ?? 1) > 0);
+        if (!slot || slot.isSkill || slot.ID !== butterflyWing || !hasWing) return false;
+        if (name === 'shortcut:verify-emergency') return true;
+        if (!inputState().canMove || !shortcuts.onShortCut) return false;
+        shortcuts.onShortCut({ cmd: `EXECUTE${index}` });
+        return true;
+    }
+    if (name === 'shortcut:target') {
         const { index, target, gid } = value ?? {};
         if (!Number.isInteger(index) || index < 0 || index > 8) return false;
         const player = Session.Entity;
@@ -43,7 +57,9 @@ def main():
     bridge_text = bridge.read_text(encoding="utf-8")
     engine_text = engine.read_text(encoding="utf-8")
     anchor = "    if (name === 'shortcut:assign'"
-    action_start = bridge_text.find("    if (name === 'shortcut:target') {")
+    action_start = bridge_text.find("    if (name === 'shortcut:verify-emergency'")
+    if action_start < 0:
+        action_start = bridge_text.find("    if (name === 'shortcut:target') {")
     if action_start >= 0:
         action_end = bridge_text.index(anchor, action_start)
         bridge_text = bridge_text[:action_start] + BRIDGE_ACTION + bridge_text[action_end:]

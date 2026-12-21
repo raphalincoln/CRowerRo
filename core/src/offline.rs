@@ -22,6 +22,8 @@ use crate::{
 pub const ORIGIN: &str = "http://127.0.0.1:13338";
 const PENDING: Duration = Duration::from_secs(180);
 const SESSION: Duration = Duration::from_secs(35);
+const ROUTE_MIN_HP_PERCENT: u64 = 60;
+const BUTTERFLY_WING_ID: u64 = 602;
 const RECONNECT: Duration = Duration::from_secs(12);
 const UNAVAILABLE: ProfileError = ("SESSION_ERROR", "Sessão indisponível.");
 
@@ -72,6 +74,7 @@ struct Launch {
     movement: Option<Value>,
     hunting: bool,
     desktop: bool,
+    resume_pending: bool,
     events: VecDeque<Value>,
     event_seq: u64,
     settings: Value,
@@ -81,23 +84,60 @@ struct Launch {
     last_crossing: Option<(String, Instant)>,
     auto_sale_trip: Option<AutoSaleTrip>,
     sale_armed: bool,
+    death: DeathRecovery,
+    emergency_deadline: Option<Instant>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Default)]
+struct DeathRecovery {
+    dead: bool,
+    recent: VecDeque<Instant>,
+    trip: Option<(String, Instant)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 enum SalePhase {
     Travel,
     Florist,
     Selling,
     Return,
+    ReturnPaused,
+    Uncertain,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SaleTrigger {
+    Weight,
+    Manual,
+    Reconnect,
+}
+
+impl SalePhase {
+    fn paused(self) -> bool {
+        matches!(self, Self::Uncertain | Self::ReturnPaused)
+    }
+}
+
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
 struct AutoSaleTrip {
     id: u64,
     origin: String,
     steps: HashMap<String, [u16; 2]>,
     items: Vec<u64>,
     phase: SalePhase,
+    #[serde(skip, default = "Instant::now")]
     deadline: Instant,
+    before_sale: Option<(u64, u64, Vec<u64>)>,
+    pending_shortcut: Option<u64>,
+    #[serde(skip)]
+    reconciles_after_restart: bool,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct SaleCheckpoint {
+    ticket: String,
+    deadline_ms: u64,
+    trip: AutoSaleTrip,
 }
 
 struct HuntRoute {
@@ -157,6 +197,7 @@ impl Offline {
         // Existing profiles keep their last effective settings on upgrade.
         let mut active = json!({
             "recovery": Recovery::default(),
+            "death-recovery": {"automatic": false, "minHp": 80},
             "cura": {"enabled":false,"threshold":40,"slot":0},
             "atalho-caca": {"enabled":false,"slot":0,"confirm":false,"delaySeconds":3},
             "auto-sale": {"enabled":false,"threshold":80,"slot":2},
@@ -253,11 +294,76 @@ impl Offline {
             .map_err(|_| UNAVAILABLE)
     }
 
+    fn sale_checkpoint_path(&self, id: &str) -> PathBuf {
+        self.1.join(format!("{id}.sale.json"))
+    }
+
+    fn save_sale_checkpoint(&self, id: &str, ticket: &str, trip: &AutoSaleTrip) -> Result<(), ProfileError> {
+        let path = self.sale_checkpoint_path(id);
+        let tmp = path.with_extension("tmp");
+        let deadline_ms = now_ms().saturating_add(
+            trip.deadline.saturating_duration_since(Instant::now()).as_millis() as u64,
+        );
+        let bytes = serde_json::to_vec(&json!({"ticket": ticket, "deadline_ms": deadline_ms, "trip": trip}))
+            .map_err(|_| UNAVAILABLE)?;
+        fs::create_dir_all(&self.1).and_then(|()| {
+            use std::io::Write;
+            let mut file = fs::File::create(&tmp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp, &path)
+        }).map_err(|_| UNAVAILABLE)
+    }
+
+    fn read_sale_checkpoint(&self, id: &str) -> Result<Option<SaleCheckpoint>, ProfileError> {
+        match fs::read(self.sale_checkpoint_path(id)) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|_| UNAVAILABLE),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(UNAVAILABLE),
+        }
+    }
+
+    fn clear_sale_checkpoint(&self, id: &str) -> Result<(), ProfileError> {
+        match fs::remove_file(self.sale_checkpoint_path(id)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(UNAVAILABLE),
+        }
+    }
+
+    fn cancel_sale_checkpoint(&self, id: &str, ticket: &str, trip: &mut AutoSaleTrip) -> Result<(), ProfileError> {
+        if matches!(trip.phase, SalePhase::Return | SalePhase::ReturnPaused) {
+            trip.phase = SalePhase::ReturnPaused;
+            return self.save_sale_checkpoint(id, ticket, trip);
+        }
+        if matches!(trip.phase, SalePhase::Selling | SalePhase::Uncertain) {
+            trip.phase = SalePhase::Uncertain;
+            self.save_sale_checkpoint(id, ticket, trip)
+        } else {
+            self.clear_sale_checkpoint(id)
+        }
+    }
+
     pub fn recovery(&self, id: &str, rule: Option<&Value>) -> Result<Value, ProfileError> {
         let Some(rule) = rule else { return self.setting(id, "recovery") };
         let settings: Recovery = serde_json::from_value(rule.clone())
             .map_err(|_| ("INVALID_ARGUMENT", "Opções de reconexão inválidas."))?;
         self.save_setting(id, "recovery", json!(settings))
+    }
+
+    pub fn death_recovery(&self, id: &str, rule: Option<&Value>) -> Result<Value, ProfileError> {
+        let Some(rule) = rule else {
+            let saved = self.setting(id, "death-recovery")?;
+            return Ok(if saved.is_null() { json!({"automatic": false, "minHp": 80}) } else { saved });
+        };
+        let (Some(automatic), Some(min_hp)) = (
+            rule["automatic"].as_bool(),
+            rule["minHp"].as_u64().filter(|hp| (1..=100).contains(hp)),
+        ) else {
+            return Err(("INVALID_ARGUMENT", "Escolha o modo e um HP mínimo de 1 a 100%."));
+        };
+        self.save_setting(id, "death-recovery", json!({"automatic": automatic, "minHp": min_hp}))
     }
 
     pub fn healing(&self, id: &str, rule: Option<&Value>) -> Result<Value, ProfileError> {
@@ -314,59 +420,137 @@ impl Offline {
     }
 
     fn start_auto_sale(
-        &self, id: &str, launch: &mut Launch, map: &str, portals: &crate::maps::Portals,
-    ) -> Result<Option<u64>, ProfileError> {
+        &self, id: &str, launch: &mut Launch, map: &str, portals: &crate::maps::Portals, trigger: SaleTrigger,
+    ) -> Result<(), ProfileError> {
+        let explicit = trigger != SaleTrigger::Weight;
         let rule = &launch.settings["auto-sale"];
         let character = &launch.state["character"];
-        if rule["enabled"] != true
-            || !character["ts"].as_u64().is_some_and(|ts| now_ms().saturating_sub(ts) < 10_000)
-        {
-            return Ok(None);
+        if !character["ts"].as_u64().is_some_and(|ts| now_ms().saturating_sub(ts) < 10_000) {
+            if explicit { return Err(("INVENTORY_UNAVAILABLE", "Aguarde a Torre atualizar o inventário.")); }
+            return Ok(());
         }
-        let (Some(weight), Some(max)) = (character["weight"].as_f64(), character["weightMax"].as_f64()) else {
-            return Ok(None);
+        if !explicit {
+            if rule["enabled"] != true { return Ok(()); }
+            let (Some(weight), Some(max)) = (character["weight"].as_f64(), character["weightMax"].as_f64()) else {
+                return Ok(());
+            };
+            if max <= 0.0 || weight * 100.0 < max * rule["threshold"].as_f64().unwrap_or(80.0) {
+                launch.sale_armed = true;
+                return Ok(());
+            }
+            if !launch.sale_armed { return Ok(()); }
+        }
+        let Some(inventory) = character["saleInventory"].as_array() else {
+            if explicit { return Err(("INVENTORY_UNAVAILABLE", "O cliente não disponibilizou a lista de itens para venda.")); }
+            return Ok(());
         };
-        if max <= 0.0 || weight * 100.0 < max * rule["threshold"].as_f64().unwrap_or(80.0) {
-            launch.sale_armed = true;
-            return Ok(None);
+        let origin = if explicit {
+            launch.settings["destino-caca"].as_str().unwrap_or(map)
+        } else { map };
+        if map != "prontera" && launch.state["emergencyStock"].as_u64().unwrap_or_default() < 2 {
+            if explicit {
+                return Err(("EMERGENCY_RESERVE", "A venda em campo exige uma Asa de Borboleta para ir à cidade e outra de reserva."));
+            }
+            return Ok(());
         }
-        if !launch.sale_armed {
-            return Ok(None);
-        }
-        let Some(inventory) = character["saleInventory"].as_array() else { return Ok(None) };
         let rules = &launch.settings["map-rules"];
         let mut items = std::collections::BTreeSet::new();
-        for monster in rules[map]["rules"].as_object().into_iter().flat_map(|rules| rules.values()) {
+        for monster in rules[origin]["rules"].as_object().into_iter().flat_map(|rules| rules.values()) {
             for (item, sell) in monster["sell"].as_object().into_iter().flatten() {
                 if sell == true {
                     if let Ok(id) = item.parse::<u64>() {
-                        if inventory.contains(&json!(id)) { items.insert(id); }
+                        if id != BUTTERFLY_WING_ID && inventory.contains(&json!(id)) { items.insert(id); }
                     }
                 }
             }
         }
         if items.is_empty() {
-            return Ok(None);
+            if explicit { return Err(("NO_SALE_ITEMS", "O inventário não tem itens marcados para venda nesse mapa de caça.")); }
+            return Ok(());
+        }
+        let Some(steps) = portals.route("prontera", origin) else {
+            return Err(("ROUTE_UNAVAILABLE", "Não há rota conhecida de Prontera até o mapa de caça."));
+        };
+        if self.read_sale_checkpoint(id)?.is_some() {
+            return Err(("SALE_REVIEW_REQUIRED", "Há uma venda anterior pendente de conferência. Nenhuma nova venda foi enviada."));
         }
         launch.sale_armed = false;
         self.set_hunting(id, false)?;
         launch.hunting = false;
         launch.combat = None;
         launch.movement = None;
-        let Some(steps) = portals.route("prontera", map) else {
-            launch.push_event("rotina", "Auto Vendas pausada: não há rota conhecida de volta ao mapa de caça.", "WARN");
-            return Ok(None);
-        };
         let in_town = map == "prontera";
         let slot = rule["slot"].as_u64().unwrap_or(2);
-        launch.auto_sale_trip = Some(AutoSaleTrip {
-            id: now_ms(), origin: map.into(), steps, items: items.into_iter().collect(),
+        let trip = AutoSaleTrip {
+            id: now_ms(), origin: origin.into(), steps, items: items.into_iter().collect(),
             phase: if in_town { SalePhase::Florist } else { SalePhase::Travel },
             deadline: Instant::now() + Duration::from_secs(if in_town { 180 } else { 20 }),
-        });
+            before_sale: None,
+            pending_shortcut: (!in_town).then_some(slot),
+            reconciles_after_restart: false,
+        };
+        self.save_sale_checkpoint(id, &launch.ticket, &trip)?;
+        launch.auto_sale_trip = Some(trip);
         launch.last_crossing = None;
-        launch.push_event("rotina", &format!("Limite de peso atingido em {map}. Auto Vendas iniciada."), "INFO");
-        Ok((!in_town).then_some(slot))
+        let event = match trigger {
+            SaleTrigger::Manual => format!("Venda manual iniciada. Destino de retorno: {origin}."),
+            SaleTrigger::Weight => format!("Limite de peso atingido em {map}. Auto Vendas iniciada."),
+            SaleTrigger::Reconnect => format!("Reconexão: limite de peso atingido em {map}. Auto Vendas iniciada; retorno a {origin}."),
+        };
+        launch.push_event("rotina", &event, "INFO");
+        Ok(())
+    }
+
+    pub fn sell_now(&self, id: &str, portals: &crate::maps::Portals) -> Result<Value, ProfileError> {
+        let mut launches = self.0.lock().map_err(|_| UNAVAILABLE)?;
+        let launch = launches.get_mut(id).filter(|launch| launch.live() && launch.state["state"] == "in_map")
+            .ok_or(("SESSION_NOT_FOUND", "Abra o personagem no Ragnarok Offline primeiro."))?;
+        if launch.death.dead || launch.death.trip.is_some() || launch.auto_sale_trip.is_some()
+            || launch.hunt_route.is_some() || launch.town_trip.is_some() || launch.route_started.is_some()
+        {
+            return Err(("BUSY", "Aguarde o personagem concluir a rotina atual."));
+        }
+        let map = launch.state["map"].as_str().unwrap_or_default().trim_end_matches(".gat").to_owned();
+        self.start_auto_sale(id, launch, &map, portals, SaleTrigger::Manual)?;
+        launch.state["routeFailure"] = Value::Null;
+        Ok(json!({"state": "queued"}))
+    }
+
+    fn resume_after_reconnect(
+        &self, id: &str, launch: &mut Launch, map: &str, portals: &crate::maps::Portals,
+    ) -> Result<(), ProfileError> {
+        let character = &launch.state["character"];
+        let Some((weight, max)) = character["weight"].as_f64().zip(character["weightMax"].as_f64())
+            .filter(|(weight, max)| *weight >= 0.0 && *max > 0.0)
+            .filter(|_| character["ts"].as_u64().is_some_and(|ts| now_ms().saturating_sub(ts) < 10_000))
+        else { return Ok(()) };
+        let rule = &launch.settings["auto-sale"];
+        let percent = weight * 100.0 / max;
+        let threshold = rule["threshold"].as_f64().unwrap_or(80.0);
+        if percent >= threshold {
+            if rule["enabled"] != true {
+                return Err(("OVERWEIGHT", "Limite de peso atingido e Auto Vendas desligada."));
+            }
+            self.start_auto_sale(id, launch, map, portals, SaleTrigger::Reconnect)?;
+        } else {
+            let destination = launch.settings["destino-caca"].as_str().unwrap_or(map).to_owned();
+            if destination == map {
+                self.set_hunting(id, true)?;
+                launch.hunting = true;
+                launch.sale_armed = true;
+                launch.push_event("Torre", &format!("Caça retomada após a reconexão em {map}, com {percent:.1}% de peso."), "INFO");
+            } else {
+                let steps = portals.route(map, &destination)
+                    .ok_or(("ROUTE_UNAVAILABLE", "Não há rota conhecida até o destino de caça."))?;
+                self.set_hunting(id, true)?;
+                launch.hunt_route = Some(HuntRoute {
+                    destination: destination.clone(), steps, deadline: Instant::now() + Duration::from_secs(600),
+                });
+                launch.push_event("mapa", &format!("Reconexão: {percent:.1}% de peso. Indo de {map} para {destination} antes de caçar."), "INFO");
+            }
+        }
+        launch.resume_pending = false;
+        Ok(())
     }
 
     pub fn periodic_shortcuts(&self, id: &str, rules: Option<&Value>) -> Result<Value, ProfileError> {
@@ -443,7 +627,8 @@ impl Offline {
             "SESSION_NOT_FOUND",
             "Não há uma sessão recuperável para este perfil. Reabra o jogo pela Torre.",
         ))?;
-        let launch = self.prepare_reconnect(&mut launches, id, connection, false)?;
+        let resume = self.read_settings(id)?.active["recovery"]["resume_hunt"] == true;
+        let launch = self.prepare_reconnect(&mut launches, id, connection, resume)?;
         Ok(launch.state.clone())
     }
 
@@ -503,6 +688,7 @@ impl Offline {
         resume: bool,
     ) -> Result<&'a mut Launch, ProfileError> {
         let settings = self.read_settings(id)?.active;
+        let persisted_sale = self.read_sale_checkpoint(id)?;
         let launch = launches.entry(id.to_owned()).or_insert_with(|| Launch {
             ticket: connection.ticket.clone(),
             desktop: connection.desktop,
@@ -521,21 +707,63 @@ impl Offline {
             last_crossing: None,
             auto_sale_trip: None,
             sale_armed: true,
+            death: DeathRecovery::default(),
+            emergency_deadline: None,
+            resume_pending: false,
         });
+        let same_client = launch.ticket == connection.ticket && launch.desktop == connection.desktop;
+        let now = Instant::now();
+        let last_contact = launch.updated;
         launch.ticket = connection.ticket;
         launch.desktop = connection.desktop;
         launch.profile = None;
         launch.combat = None;
         launch.movement = None;
-        launch.hunting = resume && connection.hunting;
+        launch.resume_pending = resume && (connection.hunting || (same_client
+            && (launch.resume_pending || launch.hunt_route.is_some())));
+        launch.hunting = false;
         launch.settings = settings;
-        launch.town_trip = None;
-        launch.route_started = None;
-        launch.hunt_route = None;
         launch.last_crossing = None;
-        launch.auto_sale_trip = None;
-        launch.sale_armed = true;
-        launch.updated = Instant::now();
+        if resume && same_client {
+            if launch.resume_pending { launch.hunt_route = None; }
+            if let Some(trip) = &mut launch.auto_sale_trip {
+                let remaining = trip.deadline.saturating_duration_since(last_contact);
+                trip.deadline = now + if trip.phase == SalePhase::Selling {
+                    remaining.max(Duration::from_secs(15))
+                } else { remaining };
+            }
+        } else {
+            launch.town_trip = None;
+            launch.route_started = None;
+            launch.hunt_route = None;
+            launch.auto_sale_trip = None;
+            launch.death = DeathRecovery::default();
+            launch.sale_armed = true;
+        }
+        if let Some(checkpoint) = persisted_sale.filter(|checkpoint| checkpoint.ticket == launch.ticket) {
+            if resume && launch.auto_sale_trip.is_none() {
+                let mut trip = checkpoint.trip;
+                trip.reconciles_after_restart = trip.phase == SalePhase::Selling;
+                trip.deadline = now + if trip.reconciles_after_restart {
+                    Duration::from_secs(20)
+                } else {
+                    Duration::from_millis(checkpoint.deadline_ms.saturating_sub(now_ms()).min(600_000))
+                };
+                launch.hunting = false;
+                launch.sale_armed = false;
+                launch.auto_sale_trip = Some(trip);
+            } else if !resume {
+                let mut trip = checkpoint.trip;
+                self.cancel_sale_checkpoint(id, &launch.ticket, &mut trip)?;
+                if trip.phase.paused() { launch.auto_sale_trip = Some(trip); }
+            }
+        }
+        if launch.auto_sale_trip.is_some() || launch.town_trip.is_some() || launch.route_started.is_some()
+            || launch.death.trip.is_some()
+        {
+            launch.resume_pending = false;
+        }
+        launch.updated = now;
         launch.state = json!({"state": "reconnecting", "message": "Procurando a sessão já aberta deste perfil…"});
         launch.push_event("Torre", "Comunicação com o jogo interrompida.", "WARN");
         Ok(launch)
@@ -626,7 +854,7 @@ impl Offline {
             ticket: ticket.to_owned(),
             profile: Some(profile),
             updated: Instant::now(),
-            state: json!({"state": "connecting", "message": "Aguardando o Ragnarok Offline local…"}),
+            state: json!({"state": "connecting", "message": "Inicializando o Ragnarok Offline. Na primeira abertura após fechar o jogo, isso pode levar mais de 30 segundos."}),
             combat: None,
             movement: None,
             hunting: false,
@@ -640,6 +868,9 @@ impl Offline {
             last_crossing: None,
             auto_sale_trip: None,
             sale_armed: true,
+            death: DeathRecovery::default(),
+            emergency_deadline: None,
+            resume_pending: false,
         });
         Ok(())
     }
@@ -673,14 +904,27 @@ impl Offline {
             state["combat"] = json!(launch.combat);
             state["movement"] = json!(launch.movement);
             state["hunting"] = json!(launch.hunting);
+            state["resumePending"] = json!(launch.resume_pending);
+            state["characterDead"] = json!(launch.death.dead);
+            state["deathRecovering"] = json!(launch.death.trip.is_some());
             state["settingsPending"] = json!(pending);
-            state["autoSelling"] = json!(launch.auto_sale_trip.is_some());
+            let sale_phase = launch.auto_sale_trip.as_ref().map(|trip| trip.phase);
+            state["saleUncertain"] = json!(sale_phase == Some(SalePhase::Uncertain));
+            state["autoSelling"] = json!(sale_phase.is_some_and(|phase| !phase.paused()));
+            if sale_phase == Some(SalePhase::ReturnPaused) && state["routeFailure"].is_null() {
+                state["routeFailure"] = json!("Retorno da venda pausado por HP baixo. Recupere o HP antes de reiniciar o trajeto.");
+            }
             state["huntDestination"] = json!(launch.hunt_route.as_ref().map(|route| &route.destination));
             return Ok(state);
         }
         let mut state = match launch.state["state"].as_str() {
             Some("connecting") => {
-                json!({"state": "failed", "message": "O Ragnarok Offline não confirmou a entrada no mapa."})
+                let message = if launch.profile.is_some() {
+                    "O Ragnarok Offline não se apresentou à Torre durante a inicialização."
+                } else {
+                    "O Ragnarok Offline iniciou, mas não confirmou a entrada no mapa."
+                };
+                json!({"state": "failed", "message": message})
             }
             Some("reconnecting") => {
                 json!({"state": "failed", "message": "O cliente deste perfil não respondeu. Se o jogo tiver sido fechado, reabra-o pela Torre."})
@@ -704,7 +948,42 @@ impl Offline {
             "Informe se a caça deve iniciar ou parar.",
         ))?;
         let mut launches = self.0.lock().map_err(|_| UNAVAILABLE)?;
-        let launch = launches.get_mut(id);
+        let mut launch = launches.get_mut(id);
+        if enabled {
+            if let Some(launch) = launch.as_deref_mut().filter(|launch| launch.live() && launch.state["state"] == "in_map") {
+                if launch.state["safetyReady"] != true
+                    || matches!(launch.state["emergencyStatus"].as_str(), Some("waiting" | "failed"))
+                {
+                    return Err(("EMERGENCY_NOT_READY", "Caça bloqueada: confirme a Asa de Borboleta no atalho configurado e o ponto salvo em Prontera."));
+                }
+                if let Some(trip) = launch.auto_sale_trip.as_mut().filter(|trip| trip.phase == SalePhase::ReturnPaused) {
+                    if launch.state["map"] != "prontera.gat" && launch.state["map"] != "prontera" {
+                        return Err(("EMERGENCY_NOT_READY", "O retorno da venda só pode ser retomado após chegar a Prontera."));
+                    }
+                    let stats = &launch.state["character"];
+                    let safe = stats["ts"].as_u64().is_some_and(|ts| now_ms().saturating_sub(ts) < 10_000)
+                        && stats["hp"].as_u64().zip(stats["hpMax"].as_u64()).is_some_and(|(hp, max)| {
+                            max > 0 && hp.saturating_mul(100) >= max.saturating_mul(ROUTE_MIN_HP_PERCENT)
+                        });
+                    if !safe {
+                        return Err(("LOW_HP", "Recupere pelo menos 60% de HP antes de retomar o retorno da venda."));
+                    }
+                    let mut resumed = trip.clone();
+                    resumed.phase = SalePhase::Return;
+                    resumed.deadline = Instant::now() + Duration::from_secs(600);
+                    self.save_sale_checkpoint(id, &launch.ticket, &resumed)?;
+                    *trip = resumed;
+                    launch.state["routeFailure"] = Value::Null;
+                    launch.state["emergencyStatus"] = Value::Null;
+                    launch.last_crossing = None;
+                    launch.push_event("rotina", "HP suficiente. Retorno da venda retomado.", "INFO");
+                    return Ok(json!({"hunting": false, "autoSelling": true}));
+                }
+            }
+        }
+        if enabled && launch.as_ref().is_some_and(|launch| launch.death.dead || launch.death.trip.is_some()) {
+            return Err(("BUSY", "O personagem está morto ou em recuperação."));
+        }
         if enabled && launch.as_ref().is_some_and(|launch| launch.auto_sale_trip.is_some() || launch.town_trip.is_some() || launch.route_started.is_some()) {
             return Err(("BUSY", "Aguarde a chegada ao destino antes de iniciar a caça."));
         }
@@ -726,7 +1005,7 @@ impl Offline {
                     "ROUTE_UNAVAILABLE", "Nenhuma rota de portais conhecida para esse destino.",
                 ))?;
                 let mut connection = self.connection(id).ok_or(UNAVAILABLE)?;
-                connection.hunting = false;
+                connection.hunting = true;
                 self.save_connection(id, &connection)?;
                 let current = launch.unwrap();
                 current.hunting = false;
@@ -737,6 +1016,8 @@ impl Offline {
                     destination: destination.into(), steps,
                     deadline: Instant::now() + Duration::from_secs(600),
                 });
+                current.state["routeFailure"] = Value::Null;
+                current.state["emergencyStatus"] = Value::Null;
                 current.push_event("mapa", &format!("Indo para {destination} para iniciar a caça."), "INFO");
                 return Ok(json!({"hunting": false, "huntDestination": destination}));
             }
@@ -755,11 +1036,21 @@ impl Offline {
         }
         if let Some(launch) = launch {
             launch.hunting = enabled;
+            launch.resume_pending = false;
+            if enabled {
+                launch.state["routeFailure"] = Value::Null;
+                launch.state["emergencyStatus"] = Value::Null;
+            }
             launch.last_crossing = None;
+            if !enabled && launch.death.trip.take().is_some() {
+                launch.push_event("morte", "Recuperação após morte cancelada.", "INFO");
+            }
             if enabled {
                 launch.sale_armed = true;
-            } else if launch.auto_sale_trip.take().is_some() {
-                launch.push_event("rotina", "Auto Vendas cancelada.", "INFO");
+            } else if let Some(trip) = &mut launch.auto_sale_trip {
+                self.cancel_sale_checkpoint(id, &launch.ticket, trip)?;
+                if !trip.phase.paused() { launch.auto_sale_trip = None; }
+                launch.push_event("rotina", "Auto Vendas cancelada. Uma venda já enviada permanece bloqueada até conferência.", "INFO");
             }
             if launch.hunt_route.take().is_some() {
                 launch.push_event("mapa", "Deslocamento para a caça cancelado.", "INFO");
@@ -1000,6 +1291,8 @@ fn exchange(offline: &Offline, body: &str, desktop: bool, portals: &crate::maps:
         }
         let result = json!({"login": profile.login, "password": profile.password, "selection": profile.character, "profileId": id});
         launch.profile = None;
+        launch.updated = Instant::now();
+        launch.state["message"] = json!("Cliente conectado. Entrando no personagem e carregando o mapa…");
         return Json(result).into_response();
     }
     if launch.profile.is_some() {
@@ -1047,8 +1340,18 @@ fn exchange(offline: &Offline, body: &str, desktop: bool, portals: &crate::maps:
                     "Conexão recuperada com o cliente já aberto.",
                     "INFO",
                 );
-                if launch.hunting {
-                    launch.push_event("Torre", "Caça retomada após a reconexão.", "INFO");
+                if let Some(trip) = &launch.auto_sale_trip {
+                    let stage = match trip.phase {
+                        SalePhase::Travel => "viagem a Prontera",
+                        SalePhase::Florist => "ida à Florista Mel",
+                        SalePhase::Selling => "verificação da venda já iniciada, sem reenviar a ordem",
+                        SalePhase::Return => "retorno ao mapa de caça",
+                        SalePhase::ReturnPaused => "pausa do retorno por HP baixo",
+                        SalePhase::Uncertain => "pausa para conferência de uma venda de resultado incerto",
+                    };
+                    launch.push_event("rotina", &format!("Reconexão: retomando {stage}."), "INFO");
+                } else if launch.resume_pending {
+                    launch.push_event("Torre", "Reconexão: aguardando peso e mapa atualizados antes de retomar.", "INFO");
                 } else if let Some(mut connection) = offline.connection(id) {
                     connection.hunting = false;
                     if offline.save_connection(id, &connection).is_err() {
@@ -1063,7 +1366,8 @@ fn exchange(offline: &Offline, body: &str, desktop: bool, portals: &crate::maps:
                     let revisiting = launch.last_crossing.as_ref().is_some_and(|(from, time)| {
                         from == current && time.elapsed() < Duration::from_secs(20)
                     });
-                    if revisiting && (launch.hunting || launch.hunt_route.is_some() || launch.route_started.is_some() || launch.auto_sale_trip.is_some()) {
+                    if revisiting && (launch.hunting || launch.hunt_route.is_some() || launch.route_started.is_some()
+                        || launch.auto_sale_trip.as_ref().is_some_and(|trip| !trip.phase.paused())) {
                         if let Some(mut connection) = offline.connection(id) {
                             connection.hunting = false;
                             if offline.save_connection(id, &connection).is_err() {
@@ -1073,7 +1377,12 @@ fn exchange(offline: &Offline, body: &str, desktop: bool, portals: &crate::maps:
                         launch.hunting = false;
                         launch.hunt_route = None;
                         launch.route_started = None;
-                        launch.auto_sale_trip = None;
+                        if let Some(trip) = &mut launch.auto_sale_trip {
+                            if offline.cancel_sale_checkpoint(id, &launch.ticket, trip).is_err() {
+                                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                            }
+                            if !trip.phase.paused() { launch.auto_sale_trip = None; }
+                        }
                         launch.push_event("mapa", &format!("Movimento pausado: travessia repetida entre {previous} e {current}."), "WARN");
                     }
                     launch.last_crossing = Some((previous, Instant::now()));
@@ -1082,9 +1391,202 @@ fn exchange(offline: &Offline, body: &str, desktop: bool, portals: &crate::maps:
             }
             launch.updated = Instant::now();
             let character = launch.state.get("character").cloned();
+            let was_blocked = launch.state["safetyBlocked"] == true;
+            let mut route_failure = launch.state["routeFailure"].clone();
+            let emergency_status = launch.state["emergencyStatus"].clone();
+            let emergency_slot = launch.settings["auto-sale"]["slot"].as_u64().unwrap_or(2);
+            let proof = &message["emergency"];
+            let safety_ready = proof["slot"].as_u64() == Some(emergency_slot)
+                && proof["saveMap"] == "prontera" && proof["stock"].as_u64().is_some_and(|stock| stock > 0);
+            if was_blocked && safety_ready { route_failure = Value::Null; }
             launch.state = json!({"state": "in_map", "map": message["map"],
-                "position": message["position"], "character": character,
+                "position": message["position"], "character": character, "routeFailure": route_failure,
+                "safetyReady": safety_ready, "emergencyStatus": emergency_status,
+                "safetyBlocked": was_blocked && !safety_ready,
+                "emergencyStock": if safety_ready { proof["stock"].as_u64().unwrap_or_default() } else { 0 },
                 "huntStuck": launch.hunting && message["huntStuck"] == true});
+            let map = message["map"].as_str().unwrap_or_default().trim_end_matches(".gat");
+            let stats = &launch.state["character"];
+            let server_health = stats["ts"].as_u64()
+                .filter(|ts| now_ms().saturating_sub(*ts) < 10_000)
+                .and(stats["hp"].as_u64().zip(stats["hpMax"].as_u64()))
+                .filter(|(_, max)| *max > 0);
+            let health = server_health.or_else(|| message["hp"].as_u64().zip(message["maxHp"].as_u64()));
+            if let Some((hp, max_hp)) = health {
+                if hp == 0 {
+                    if !launch.death.dead {
+                        let recovering = launch.death.trip.take().is_some();
+                        let active = launch.hunting || launch.resume_pending || launch.hunt_route.is_some() || launch.auto_sale_trip.is_some() || recovering;
+                        let destination = launch.settings["destino-caca"].as_str()
+                            .or_else(|| launch.auto_sale_trip.as_ref().map(|trip| trip.origin.as_str()))
+                            .unwrap_or(map).to_owned();
+                        if active && offline.set_hunting(id, false).is_err() {
+                            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                        }
+                        launch.death.dead = true;
+                        launch.hunting = false;
+                        launch.resume_pending = false;
+                        launch.hunt_route = None;
+                        if let Some(trip) = &mut launch.auto_sale_trip {
+                            if offline.cancel_sale_checkpoint(id, &launch.ticket, trip).is_err() {
+                                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                            }
+                            if !trip.phase.paused() { launch.auto_sale_trip = None; }
+                        }
+                        launch.town_trip = None;
+                        launch.route_started = None;
+                        launch.last_crossing = None;
+                        launch.combat = None;
+                        launch.movement = None;
+                        launch.push_event("morte", "Personagem morreu. Ações da Torre interrompidas.", "WARN");
+                        let now = Instant::now();
+                        launch.death.recent.retain(|death| now.duration_since(*death) < Duration::from_secs(300));
+                        launch.death.recent.push_back(now);
+                        if active && launch.settings["death-recovery"]["automatic"] == true {
+                            if launch.death.recent.len() >= 2 {
+                                launch.push_event("morte", "Caça interrompida: duas mortes em cinco minutos.", "WARN");
+                            } else {
+                                launch.death.trip = Some((destination, now));
+                            }
+                        }
+                    }
+                    if launch.death.trip.as_ref().is_some_and(|(_, start)| start.elapsed() >= Duration::from_secs(20)) {
+                        launch.death.trip = None;
+                        launch.push_event("morte", "O jogo não confirmou o retorno ao ponto salvo.", "WARN");
+                    }
+                    return Json(json!({"hunt": false, "returnToSavePoint": launch.death.trip.is_some()})).into_response();
+                }
+                launch.death.dead = false;
+                if let Some((destination, start)) = launch.death.trip.clone() {
+                    let mut healing = launch.settings["cura"].clone();
+                    let min_hp = launch.settings["death-recovery"]["minHp"].as_u64().unwrap_or(80);
+                    healing["threshold"] = json!(min_hp);
+                    if max_hp == 0 || hp.saturating_mul(100) < max_hp.saturating_mul(min_hp) {
+                        if start.elapsed() < Duration::from_secs(30) {
+                            return Json(json!({"hunt": false, "healing": healing})).into_response();
+                        }
+                        launch.death.trip = None;
+                        launch.push_event("morte", "Caça interrompida: o HP mínimo não foi recuperado. Confira a cura e o atalho.", "WARN");
+                    } else {
+                        launch.death.trip = None;
+                        launch.last_crossing = None;
+                        if destination == map {
+                            if offline.set_hunting(id, true).is_err() {
+                                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                            }
+                            launch.hunting = true;
+                            launch.push_event("morte", "HP recuperado. Caça retomada.", "INFO");
+                        } else if let Some(steps) = portals.route(map, &destination) {
+                            launch.push_event("morte", &format!("HP recuperado. Voltando a {destination} para retomar a caça."), "INFO");
+                            launch.hunt_route = Some(HuntRoute {
+                                destination, steps, deadline: Instant::now() + Duration::from_secs(600),
+                            });
+                        } else {
+                            launch.push_event("morte", &format!("Caça interrompida: rota indisponível de {map} a {destination}."), "WARN");
+                        }
+                    }
+                }
+            }
+            let traveling_for_sale = launch.auto_sale_trip.as_ref().is_some_and(|trip|
+                matches!(trip.phase, SalePhase::Travel | SalePhase::Florist | SalePhase::Return));
+            let moving_on_route = traveling_for_sale || launch.hunt_route.is_some() || launch.route_started.is_some();
+            let low_route_hp = [health, message["hp"].as_u64().zip(message["maxHp"].as_u64())]
+                .into_iter().flatten().any(|(hp, max)| {
+                    max > 0 && hp > 0 && hp.saturating_mul(100) < max.saturating_mul(ROUTE_MIN_HP_PERCENT)
+                });
+            if matches!(emergency_status.as_str(), Some("waiting" | "failed")) {
+                if map == "prontera" && map_position(&message) {
+                    let confirmed = emergency_status == "waiting";
+                    launch.emergency_deadline = None;
+                    launch.state["emergencyStatus"] = json!("sheltered");
+                    launch.state["routeFailure"] = json!("Em Prontera. Rotina pausada após a emergência.");
+                    launch.push_event("mapa", if confirmed {
+                        "Chegada a Prontera confirmada após solicitar a saída de emergência. Rotina pausada."
+                    } else {
+                        "Chegada a Prontera confirmada após a falha de saída. Rotina pausada."
+                    }, "WARN");
+                } else if emergency_status == "waiting"
+                    && launch.emergency_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    launch.emergency_deadline = None;
+                    launch.state["emergencyStatus"] = json!("failed");
+                    let reason = "Emergência: o jogo não confirmou chegada a Prontera. O personagem pode continuar sob ataque.";
+                    launch.state["routeFailure"] = json!(reason);
+                    launch.push_event("mapa", reason, "WARN");
+                }
+                return Json(json!({"hunt": false, "emergencySlot": emergency_slot})).into_response();
+            }
+            let failed_healing_under_attack = message["healingFailed"] == true && message["underAttack"] == true;
+            let stalled_under_attack = map != "prontera" && message["underAttack"] == true
+                && launch.state["routeFailure"].as_str().is_some_and(|reason| reason.starts_with("Rota travada"));
+            if ((moving_on_route || launch.hunting || launch.resume_pending) && (low_route_hp || failed_healing_under_attack)) || stalled_under_attack {
+                if offline.set_hunting(id, false).is_err() {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+                launch.hunting = false;
+                launch.resume_pending = false;
+                if let Some(trip) = &mut launch.auto_sale_trip {
+                    if matches!(trip.phase, SalePhase::Return | SalePhase::ReturnPaused) {
+                        let mut paused = trip.clone();
+                        paused.phase = SalePhase::ReturnPaused;
+                        if offline.save_sale_checkpoint(id, &launch.ticket, &paused).is_err() {
+                            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                        }
+                        *trip = paused;
+                    } else {
+                        if offline.clear_sale_checkpoint(id).is_err() {
+                            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                        }
+                        launch.auto_sale_trip = None;
+                    }
+                }
+                launch.hunt_route = None;
+                launch.route_started = None;
+                launch.combat = None;
+                launch.movement = None;
+                let reason = if stalled_under_attack { "rota travada sob ataque".to_owned() }
+                    else if failed_healing_under_attack { "dano contínuo e cura sem efeito".to_owned() }
+                    else { format!("HP abaixo de {ROUTE_MIN_HP_PERCENT}%") };
+                let use_escape = map != "prontera" && safety_ready;
+                let (status, detail) = if use_escape {
+                    launch.emergency_deadline = Some(Instant::now() + Duration::from_secs(12));
+                    ("waiting", "saída de emergência solicitada. Aguardando chegada a Prontera")
+                } else if map == "prontera" {
+                    ("sheltered", "personagem já está em Prontera. Rotina pausada")
+                } else {
+                    ("failed", "saída indisponível. O personagem pode continuar sob ataque")
+                };
+                let failure = format!("Emergência em {map}: {reason}. {detail}.");
+                launch.state["emergencyStatus"] = json!(status);
+                launch.state["routeFailure"] = json!(failure);
+                launch.push_event("mapa", &failure, "WARN");
+                return Json(json!({"hunt": false, "emergencySlot": emergency_slot,
+                    "emergencyUse": use_escape.then_some(emergency_slot)})).into_response();
+            }
+            if !safety_ready && (moving_on_route || launch.hunting) {
+                if launch.state["routeFailure"].is_null() {
+                    let message = if map == "prontera" {
+                        "Saída não verificada. Caça e retorno bloqueados em Prontera."
+                    } else {
+                        "Saída não verificada em campo. Não há confirmação de que o personagem esteja a salvo."
+                    };
+                    launch.state["routeFailure"] = json!(message);
+                    launch.state["safetyBlocked"] = json!(true);
+                    launch.push_event("mapa", message, "WARN");
+                }
+                return Json(json!({"hunt": false, "emergencySlot": emergency_slot})).into_response();
+            }
+            if launch.resume_pending && safety_ready {
+                if let Err((_, reason)) = offline.resume_after_reconnect(id, launch, map, portals) {
+                    if offline.set_hunting(id, false).is_err() {
+                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    }
+                    launch.resume_pending = false;
+                    let failure = format!("Retomada pausada: {reason}");
+                    launch.state["routeFailure"] = json!(failure);
+                    launch.push_event("Torre", &failure, "WARN");
+                }
+            }
             let walk = launch
                 .movement
                 .as_mut()
@@ -1117,7 +1619,6 @@ fn exchange(offline: &Offline, body: &str, desktop: bool, portals: &crate::maps:
             if attack {
                 launch.combat = Some(json!({"state": "sent"}));
             }
-            let map = message["map"].as_str().unwrap_or_default().trim_end_matches(".gat");
             let mut portal = None;
             let mut florist = false;
             if let Some(route) = &launch.hunt_route {
@@ -1136,8 +1637,15 @@ fn exchange(offline: &Offline, body: &str, desktop: bool, portals: &crate::maps:
                 } else if Instant::now() < route.deadline && route.steps.contains_key(map) {
                     portal = route.steps.get(map).copied();
                 } else {
+                    let reason = if route.deadline <= Instant::now() { "tempo de viagem esgotado" }
+                        else { "não há portal planejado a partir deste mapa" };
+                    if offline.set_hunting(id, false).is_err() {
+                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    }
                     launch.hunt_route = None;
-                    launch.push_event("mapa", &format!("Rota de caça interrompida em {map}."), "WARN");
+                    let failure = format!("Rota travada em {map}: {reason}.");
+                    launch.state["routeFailure"] = json!(failure);
+                    launch.push_event("mapa", &failure, "WARN");
                 }
             }
             if let Some((started, to_florist)) = launch.route_started {
@@ -1182,24 +1690,49 @@ fn exchange(offline: &Offline, body: &str, desktop: bool, portals: &crate::maps:
             let mut sale_items = None;
             let mut sale_range = false;
             if let Some(trip) = &mut launch.auto_sale_trip {
-                let near_florist = || message["position"][0].as_i64().is_some_and(|x| (x - 58).abs() <= 2)
-                    && message["position"][1].as_i64().is_some_and(|y| (y - 182).abs() <= 2);
+                let prior_trip = trip.clone();
+                let near_florist = || message["position"][0].as_i64().is_some_and(|x| (x - 58).abs() <= 1)
+                    && message["position"][1].as_i64().is_some_and(|y| (y - 182).abs() <= 1);
                 let mut failure = None;
-                if Instant::now() >= trip.deadline {
+                let inventory = &launch.state["character"];
+                let observation = inventory["ts"].as_u64().zip(inventory["zeny"].as_u64())
+                    .zip(inventory["saleInventory"].as_array());
+                let sold_types = if trip.phase == SalePhase::Selling && map == "prontera" {
+                    trip.before_sale.as_ref().zip(observation).and_then(|((before_ts, before_zeny, before_items), ((ts, zeny), items))| {
+                        (ts > *before_ts && zeny > *before_zeny).then(|| {
+                            before_items.iter().filter(|id| !items.contains(&json!(id))).count()
+                        })
+                    }).unwrap_or_default()
+                } else { 0 };
+                if sold_types > 0 {
+                    trip.phase = SalePhase::Return;
+                    trip.deadline = Instant::now() + Duration::from_secs(600);
+                    launch.last_crossing = None;
+                }
+                if !trip.phase.paused() && Instant::now() >= trip.deadline {
                     failure = Some(match trip.phase {
                         SalePhase::Travel => "O atalho não levou o personagem a Prontera.",
                         SalePhase::Florist => "O personagem não chegou à Florista Mel.",
                         SalePhase::Selling => "O jogo não confirmou a venda.",
                         SalePhase::Return => "O personagem não confirmou a chegada ao mapa de caça.",
+                        SalePhase::Uncertain => unreachable!(),
+                        SalePhase::ReturnPaused => unreachable!(),
                     });
                 } else {
                     match trip.phase {
                         SalePhase::Travel if map == "prontera" => {
                             trip.phase = SalePhase::Florist;
+                            trip.pending_shortcut = None;
                             trip.deadline = Instant::now() + Duration::from_secs(180);
                         }
                         SalePhase::Florist if map == "prontera" => {
-                            if near_florist() {
+                            if near_florist() && observation.is_some_and(|((ts, _), _)| now_ms().saturating_sub(ts) < 10_000) {
+                                trip.before_sale = observation.and_then(|((ts, zeny), inventory)| {
+                                    (now_ms().saturating_sub(ts) < 10_000).then(|| (
+                                        ts, zeny, trip.items.iter().copied()
+                                            .filter(|id| inventory.contains(&json!(id))).collect(),
+                                    ))
+                                });
                                 trip.phase = SalePhase::Selling;
                                 trip.deadline = Instant::now() + Duration::from_secs(15);
                                 sale_items = Some(json!({"id": trip.id, "items": trip.items}));
@@ -1211,6 +1744,9 @@ fn exchange(offline: &Offline, body: &str, desktop: bool, portals: &crate::maps:
                         SalePhase::Return if map == trip.origin => {
                             if offline.set_hunting(id, true).is_err() {
                                 failure = Some("Não foi possível retomar a caça.");
+                            } else if offline.clear_sale_checkpoint(id).is_err() {
+                                let _ = offline.set_hunting(id, false);
+                                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                             } else {
                                 launch.auto_sale_trip = None;
                                 launch.hunting = true;
@@ -1224,34 +1760,112 @@ fn exchange(offline: &Offline, body: &str, desktop: bool, portals: &crate::maps:
                         SalePhase::Florist | SalePhase::Selling if map != "prontera" => {
                             failure = Some("O personagem saiu de Prontera antes da venda.");
                         }
+                        SalePhase::Travel => {
+                            if let Some(slot) = trip.pending_shortcut.take() {
+                                town_shortcut = Some(slot);
+                                trip.deadline = Instant::now() + Duration::from_secs(20);
+                            }
+                        }
                         _ => {}
                     }
                 }
                 if let Some(failure) = failure {
-                    launch.auto_sale_trip = None;
+                    if let Some(trip) = &mut launch.auto_sale_trip {
+                        if offline.cancel_sale_checkpoint(id, &launch.ticket, trip).is_err() {
+                            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                        }
+                        if !trip.phase.paused() { launch.auto_sale_trip = None; }
+                    }
                     launch.push_event("rotina", &format!("Auto Vendas pausada: {failure}"), "WARN");
+                } else if let Some(trip) = &mut launch.auto_sale_trip {
+                    if trip.phase != prior_trip.phase || trip.pending_shortcut != prior_trip.pending_shortcut {
+                        if offline.save_sale_checkpoint(id, &launch.ticket, trip).is_err() {
+                            *trip = prior_trip;
+                            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                        }
+                    }
+                }
+                if sold_types > 0 {
+                    launch.push_event("rotina", &format!("Venda confirmada pelo inventário e pelos zenys: {sold_types} tipos de item saíram. Voltando ao mapa de caça."), "INFO");
                 }
             } else if launch.hunting && launch.hunt_route.is_none() && launch.route_started.is_none()
                 && launch.town_trip.is_none() && walk.is_none() && walk_to.is_none() && !attack
             {
-                match offline.start_auto_sale(id, launch, map, portals) {
-                    Ok(Some(slot)) => town_shortcut = Some(slot),
-                    Ok(None) => {}
-                    Err(_) => {
+                match offline.start_auto_sale(id, launch, map, portals, SaleTrigger::Weight) {
+                    Ok(()) => {}
+                    Err((_, message)) => {
                         launch.sale_armed = false;
-                        launch.push_event("rotina", "Não foi possível iniciar Auto Vendas.", "WARN");
+                        launch.push_event("rotina", &format!("Auto Vendas pausada: {message}"), "WARN");
                     }
                 }
             }
             let map_rules = if launch.hunting { &launch.settings["map-rules"][map] } else { &Value::Null };
             let periodic = if launch.hunting { launch.settings["periodic-shortcuts"].clone() } else { json!([]) };
-            return Json(json!({"attack": attack, "walk": walk, "walkTo": walk_to, "hunt": launch.hunting, "healing": launch.settings["cura"],
+            let healing = if launch.hunting || portal.is_some() || town_shortcut.is_some() {
+                &launch.settings["cura"]
+            } else { &Value::Null };
+            return Json(json!({"attack": attack, "walk": walk, "walkTo": walk_to, "hunt": launch.hunting, "healing": healing,
+                "emergencySlot": emergency_slot,
                 "periodicShortcuts": periodic,
                 "emptyShortcut": launch.settings["atalho-caca"], "mapRules": map_rules, "townShortcut": town_shortcut,
                 "portalAreas": portals.areas(map).collect::<Vec<_>>(),
-                "routePortal": portal, "routeRange": if sale_range || launch.route_started.is_some_and(|(_, florist)| florist) { 2 } else { 0 },
+                "routePortal": portal, "routeRange": if sale_range { 1 } else if launch.route_started.is_some_and(|(_, florist)| florist) { 2 } else { 0 },
                 "autoSale": sale_items, "talkToFlorist": florist}))
                 .into_response();
+        }
+        Some("emergencyResult") => {
+            if launch.state["emergencyStatus"] != "waiting" || launch.state["map"] != message["map"] {
+                return StatusCode::CONFLICT.into_response();
+            }
+            if message["dispatched"] == false {
+                launch.emergency_deadline = None;
+                launch.state["emergencyStatus"] = json!("failed");
+                let reason = "Emergência: o cliente recusou o atalho. Não há fuga confirmada; o personagem pode continuar sob ataque.";
+                launch.state["routeFailure"] = json!(reason);
+                launch.push_event("mapa", reason, "WARN");
+            }
+            return StatusCode::NO_CONTENT.into_response();
+        }
+        Some("routeRetry" | "routeStalled") => {
+            if launch.state["map"] != message["map"] || !map_position(&message)
+                || (launch.hunt_route.is_none() && launch.route_started.is_none() && launch.auto_sale_trip.is_none())
+            {
+                return StatusCode::CONFLICT.into_response();
+            }
+            let map = message["map"].as_str().unwrap_or_default().trim_end_matches(".gat");
+            let x = &message["position"][0];
+            let y = &message["position"][1];
+            if message["event"] == "routeRetry" {
+                let Some(attempt) = message["attempt"].as_u64().filter(|attempt| (1..=2).contains(attempt)) else {
+                    return StatusCode::BAD_REQUEST.into_response();
+                };
+                launch.push_event("mapa", &format!("Sem avanço na rota em {map} ({x}, {y}). Tentativa de recuperação {attempt}/2."), "WARN");
+                return StatusCode::NO_CONTENT.into_response();
+            }
+            let Some(reason) = message["reason"].as_str().and_then(|reason| match reason {
+                "input_blocked" => Some("o cliente não liberou o movimento"),
+                "no_crossing" => Some("o portal não confirmou a travessia"),
+                "no_progress" => Some("o personagem não avançou após duas tentativas"),
+                "unreachable" => Some("o cliente não encontrou caminho alcançável"),
+                _ => None,
+            }) else {
+                return StatusCode::BAD_REQUEST.into_response();
+            };
+            launch.hunt_route = None;
+            launch.route_started = None;
+            if let Some(trip) = &mut launch.auto_sale_trip {
+                if offline.cancel_sale_checkpoint(id, &launch.ticket, trip).is_err() {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+                if !trip.phase.paused() { launch.auto_sale_trip = None; }
+            }
+            let failure = format!("Rota travada em {map} ({x}, {y}): {reason}.");
+            if offline.set_hunting(id, false).is_err() {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+            launch.state["routeFailure"] = json!(failure);
+            launch.push_event("mapa", &failure, "WARN");
+            return StatusCode::NO_CONTENT.into_response();
         }
         Some("autoSaleResult") => {
             let Some(trip) = launch.auto_sale_trip.as_mut().filter(|trip| {
@@ -1259,14 +1873,29 @@ fn exchange(offline: &Offline, body: &str, desktop: bool, portals: &crate::maps:
             }) else {
                 return StatusCode::CONFLICT.into_response();
             };
+            if trip.reconciles_after_restart {
+                return StatusCode::NO_CONTENT.into_response();
+            }
             if let Some(count) = message["count"].as_u64().filter(|count| *count > 0) {
+                let previous = trip.clone();
                 trip.phase = SalePhase::Return;
                 trip.deadline = Instant::now() + Duration::from_secs(600);
+                if offline.save_sale_checkpoint(id, &launch.ticket, trip).is_err() {
+                    *trip = previous;
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
                 launch.last_crossing = None;
                 launch.push_event("rotina", &format!("Venda confirmada na Florista Mel: {count} unidades. Voltando ao mapa de caça."), "INFO");
             } else {
-                launch.auto_sale_trip = None;
-                launch.push_event("rotina", "Auto Vendas pausada: o jogo não confirmou uma venda de itens autorizados.", "WARN");
+                let reason = match message["reason"].as_str() {
+                    Some("blocked") => "a interação estava bloqueada",
+                    Some("npc") => "a Florista Mel não estava ao alcance do cliente",
+                    Some("empty") => "nenhum item autorizado apareceu na lista do NPC",
+                    Some("timeout") => "a interação com o NPC expirou",
+                    Some("rejected") => "o NPC recusou a venda",
+                    _ => "o cliente não confirmou a transação",
+                };
+                launch.push_event("rotina", &format!("Venda sem confirmação: {reason}. Conferindo inventário e zenys."), "INFO");
             }
             return StatusCode::NO_CONTENT.into_response();
         }
@@ -1356,6 +1985,11 @@ fn exchange(offline: &Offline, body: &str, desktop: bool, portals: &crate::maps:
     };
     launch.updated = Instant::now();
     if launch.state["state"] == "closed" {
+        if let Some(trip) = &mut launch.auto_sale_trip {
+            if offline.cancel_sale_checkpoint(id, &launch.ticket, trip).is_err() {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        }
         let _ = fs::remove_file(offline.connection_path(id));
         launches.retain(|_, entry| entry.ticket != ticket);
     }
@@ -1367,7 +2001,15 @@ mod tests {
     use super::*;
 
     fn exchange(offline: &Offline, body: &str, desktop: bool) -> Response {
-        super::exchange(offline, body, desktop, &crate::maps::Portals::default())
+        let mut message: Value = serde_json::from_str(body).unwrap();
+        if message["event"] == "map" {
+            message["emergency"] = verified_test_escape();
+        }
+        super::exchange(offline, &message.to_string(), desktop, &crate::maps::Portals::default())
+    }
+
+    fn verified_test_escape() -> Value {
+        json!({"slot":2,"saveMap":"prontera","stock":5})
     }
 
     fn heartbeat(offline: &Offline, id: &str, ticket: &str, x: u32) -> StatusCode {
@@ -1379,6 +2021,51 @@ mod tests {
             false,
         )
         .status()
+    }
+
+    #[test]
+    fn death_recovery_heals_then_routes_to_configured_map_and_limits_retries() {
+        let root = std::env::temp_dir().join(format!("crowerro-death-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir_all(root.join("npc/re")).unwrap();
+        fs::write(root.join("npc/scripts_warps.conf"), "npc: npc/test.txt").unwrap();
+        fs::write(root.join("npc/re/scripts_warps.conf"), "").unwrap();
+        fs::write(root.join("npc/test.txt"), "save,3,4,0\twarp\tfirst\t1,1,destination,8,9").unwrap();
+        let portals = crate::maps::Portals::load(&root, &["save".into(), "destination".into()].into()).unwrap();
+        fs::write(root.join("1.death-recovery.json"), r#"{"automatic":true,"minHp":80}"#).unwrap();
+        fs::write(root.join("1.destino-caca.json"), r#""destination""#).unwrap();
+        let offline = Offline::new(root.clone());
+        let ticket = "c".repeat(64);
+        let profile = serde_json::from_value(json!({"name":"Teste","login":"local","password":"local","mode":"slot","character":1})).unwrap();
+        offline.launch("1", &ticket, profile).unwrap();
+        assert_eq!(exchange(&offline, &json!({"event":"claim","ticket":ticket}).to_string(), false).status(), StatusCode::OK);
+        let map = |name: &str, hp: u32| {
+            assert_eq!(super::exchange(&offline, &json!({"event":"map","profileId":"1","ticket":ticket,
+                "map":name,"position":[10,10],"hp":hp,"maxHp":100,"emergency":verified_test_escape()}).to_string(), false, &portals).status(), StatusCode::OK);
+        };
+        let report_hp = |hp: u32| {
+            assert_eq!(exchange(&offline, &json!({"event":"character","ticket":ticket,
+                "character":{"name":"Teste","hp":hp,"hpMax":100}}).to_string(), false).status(), StatusCode::NO_CONTENT);
+        };
+        map("destination.gat", 100);
+        offline.hunt("1", &json!(true), &portals).unwrap();
+        report_hp(0);
+        map("destination.gat", 1);
+        assert_eq!(offline.status("1").unwrap()["deathRecovering"], true);
+        assert_eq!(offline.status("1").unwrap()["hunting"], false);
+        report_hp(79);
+        map("save.gat", 79);
+        assert!(offline.status("1").unwrap()["huntDestination"].is_null());
+        report_hp(80);
+        map("save.gat", 80);
+        assert_eq!(offline.status("1").unwrap()["huntDestination"], "destination");
+        assert_eq!(offline.status("1").unwrap()["hunting"], false);
+        map("destination.gat", 80);
+        assert_eq!(offline.status("1").unwrap()["hunting"], true);
+        report_hp(0);
+        map("destination.gat", 1);
+        assert_eq!(offline.status("1").unwrap()["deathRecovering"], false);
+        assert_eq!(offline.status("1").unwrap()["hunting"], false);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1399,20 +2086,20 @@ mod tests {
             assert_eq!(exchange(&offline, &json!({"event":"map","profileId":id,"ticket":ticket,
                 "map":name,"position":pos}).to_string(), false).status(), StatusCode::OK);
         };
-        map("prontera.gat", [58, 180]);
+        map("prontera.gat", [58, 181]);
         offline.hunt(id, &json!(true), &crate::maps::Portals::default()).unwrap();
-        let stats = |weight: u32, inventory: Vec<u32>| {
+        let stats = |weight: u32, inventory: Vec<u32>, zeny: u64| {
             let stats = json!({"event":"character","ticket":ticket,
-                "character":{"name":"Teste","weight":weight,"weightMax":100,"saleInventory":inventory}});
+                "character":{"name":"Teste","weight":weight,"weightMax":100,"saleInventory":inventory,"zeny":zeny}});
             assert_eq!(exchange(&offline, &stats.to_string(), false).status(), StatusCode::NO_CONTENT);
         };
-        stats(79, vec![501, 502]);
+        stats(79, vec![501, 502], 100);
         map("prontera.gat", [58, 180]);
         assert_eq!(offline.status(id).unwrap()["hunting"], true);
-        stats(80, vec![502]);
+        stats(80, vec![502], 100);
         map("prontera.gat", [58, 180]);
         assert_eq!(offline.status(id).unwrap()["hunting"], true);
-        stats(80, vec![501, 502]);
+        stats(80, vec![501, 502], 100);
         map("prontera.gat", [58, 180]);
         assert_eq!(offline.status(id).unwrap()["hunting"], false);
         assert_eq!(offline.status(id).unwrap()["autoSelling"], true);
@@ -1421,17 +2108,214 @@ mod tests {
             let trip = launches[id].auto_sale_trip.as_ref().unwrap();
             assert_eq!(trip.items, [501]);
         }
+        offline.0.lock().unwrap().get_mut(id).unwrap().updated -= SESSION + Duration::from_secs(1);
         map("prontera.gat", [58, 180]);
+        assert!(offline.status(id).unwrap()["autoSelling"] == true);
+        stats(80, vec![501, 502], 100);
+        map("prontera.gat", [58, 180]);
+        assert!(offline.0.lock().unwrap()[id].auto_sale_trip.as_ref().unwrap().before_sale.is_none());
+        map("prontera.gat", [58, 181]);
         let sale_id = offline.0.lock().unwrap()[id].auto_sale_trip.as_ref().unwrap().id;
+        offline.0.lock().unwrap().get_mut(id).unwrap().updated -= SESSION + Duration::from_secs(1);
+        map("prontera.gat", [58, 181]);
+        {
+            let launches = offline.0.lock().unwrap();
+            let trip = launches[id].auto_sale_trip.as_ref().unwrap();
+            assert!(trip.phase == SalePhase::Selling);
+            assert_eq!(trip.id, sale_id);
+            assert_eq!(trip.items, [501]);
+            assert!(trip.before_sale.is_some());
+        }
         let report = |sale_id| exchange(&offline, &json!({"event":"autoSaleResult","ticket":ticket,
-            "saleId":sale_id,"count":2}).to_string(), false).status();
+            "saleId":sale_id,"count":0}).to_string(), false).status();
         assert_eq!(report(sale_id + 1), StatusCode::CONFLICT);
         assert_eq!(report(sale_id), StatusCode::NO_CONTENT);
         assert_eq!(offline.status(id).unwrap()["hunting"], false);
+        std::thread::sleep(Duration::from_millis(2));
+        stats(50, vec![502], 100);
+        map("prontera.gat", [58, 180]);
+        assert_eq!(offline.status(id).unwrap()["hunting"], false);
+        stats(50, vec![502], 130);
         map("prontera.gat", [58, 180]);
         assert_eq!(offline.status(id).unwrap()["hunting"], true);
         map("prontera.gat", [58, 180]);
         assert_eq!(offline.status(id).unwrap()["autoSelling"], false);
+        {
+            let mut launches = offline.0.lock().unwrap();
+            let launch = launches.get_mut(id).unwrap();
+            launch.settings["auto-sale"]["enabled"] = json!(false);
+            launch.settings["destino-caca"] = json!("prontera");
+        }
+        assert!(offline.sell_now(id, &crate::maps::Portals::default()).is_err());
+        stats(20, vec![501, 502], 130);
+        map("test.gat", [10, 10]);
+        assert_eq!(offline.sell_now(id, &crate::maps::Portals::default()).unwrap()["state"], "queued");
+        {
+            let launches = offline.0.lock().unwrap();
+            let trip = launches[id].auto_sale_trip.as_ref().unwrap();
+            assert_eq!(trip.origin, "prontera");
+            assert_eq!(trip.items, [501]);
+            assert_eq!(trip.pending_shortcut, Some(2));
+        }
+        assert!(offline.sell_now(id, &crate::maps::Portals::default()).is_err());
+        map("test.gat", [10, 10]);
+        assert!(offline.0.lock().unwrap()[id].auto_sale_trip.as_ref().unwrap().pending_shortcut.is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sale_checkpoints_survive_new_core_without_reissuing_uncertain_sale() {
+        let root = std::env::temp_dir().join(format!("crowerro-sale-restart-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir_all(root.join("npc/re")).unwrap();
+        fs::write(root.join("npc/scripts_warps.conf"), "npc: npc/test.txt").unwrap();
+        fs::write(root.join("npc/re/scripts_warps.conf"), "").unwrap();
+        fs::write(root.join("npc/test.txt"), "prontera,3,4,0\twarp\tfirst\t1,1,field,8,9").unwrap();
+        let portals = crate::maps::Portals::load(&root, &["prontera".into(), "field".into()].into()).unwrap();
+        let id = "1";
+        let ticket = "d".repeat(64);
+        fs::write(root.join("1.destino-caca.json"), r#""field""#).unwrap();
+        fs::write(root.join("1.map-rules.json"), json!({"field":{"rules":{
+            "1001":{"sell":{"931":true,"4066":false,"602":true}}
+        }}}).to_string()).unwrap();
+        let profile = serde_json::from_value(json!({"name":"Teste","login":"local","password":"local","mode":"slot","character":1})).unwrap();
+        let mut offline = Offline::new(root.clone());
+        offline.launch(id, &ticket, profile).unwrap();
+        assert_eq!(exchange(&offline, &json!({"event":"claim","ticket":ticket}).to_string(), false).status(), StatusCode::OK);
+        let stats = |offline: &Offline, zeny: u64, items: Value| {
+            assert_eq!(exchange(offline, &json!({"event":"character","ticket":ticket,
+                "character":{"name":"Teste","weight":20,"weightMax":100,"saleInventory":items,"zeny":zeny}}
+            ).to_string(), false).status(), StatusCode::NO_CONTENT);
+        };
+        let map = |offline: &Offline, name: &str, position: [u16; 2]| {
+            super::exchange(offline, &json!({"event":"map","profileId":id,"ticket":ticket,
+                "map":name,"position":position,"emergency":verified_test_escape()}).to_string(), false, &portals)
+        };
+        async fn command(response: Response) -> Value {
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        }
+        command(map(&offline, "field.gat", [8,9])).await;
+        let mut zeny = 100;
+        for confirm in [true, false] {
+            stats(&offline, zeny, json!([931,4066,602]));
+            offline.sell_now(id, &portals).unwrap();
+            offline = Offline::new(root.clone());
+            assert_eq!(command(map(&offline, "field.gat", [8,9])).await["townShortcut"], 2);
+            assert!(command(map(&offline, "field.gat", [8,9])).await["townShortcut"].is_null());
+            command(map(&offline, "prontera.gat", [56,184])).await;
+
+            offline = Offline::new(root.clone());
+            assert_eq!(command(map(&offline, "prontera.gat", [56,184])).await["routePortal"], json!([58,182]));
+            stats(&offline, zeny, json!([931,4066,602]));
+            let sale = command(map(&offline, "prontera.gat", [57,183])).await;
+            assert_eq!(sale["autoSale"]["items"], json!([931]));
+            assert!(sale["autoSale"]["id"].is_number());
+
+            offline = Offline::new(root.clone());
+            assert!(command(map(&offline, "prontera.gat", [57,183])).await["autoSale"].is_null());
+            assert_eq!(exchange(&offline, &json!({"event":"autoSaleResult","ticket":ticket,
+                "saleId":sale["autoSale"]["id"],"count":1}).to_string(), false).status(), StatusCode::NO_CONTENT);
+            std::thread::sleep(Duration::from_millis(2));
+            stats(&offline, zeny, json!([4066]));
+            let waiting = command(map(&offline, "prontera.gat", [57,183])).await;
+            assert!(waiting["autoSale"].is_null());
+            assert!(waiting["routePortal"].is_null());
+            if confirm {
+                zeny += 88;
+                stats(&offline, zeny, json!([4066]));
+                assert_eq!(command(map(&offline, "prontera.gat", [57,183])).await["routePortal"], json!([3,4]));
+                offline = Offline::new(root.clone());
+                assert_eq!(command(map(&offline, "prontera.gat", [57,183])).await["routePortal"], json!([3,4]));
+                let danger = super::exchange(&offline, &json!({"event":"map","profileId":id,"ticket":ticket,
+                    "map":"prontera.gat","position":[57,183],"hp":55,"maxHp":100,"emergency":verified_test_escape()}).to_string(), false, &portals);
+                let paused = command(danger).await;
+                assert!(paused["routePortal"].is_null());
+                assert!(paused["healing"].is_null());
+                assert!(offline.read_sale_checkpoint(id).unwrap().unwrap().trip.phase == SalePhase::ReturnPaused);
+                offline = Offline::new(root.clone());
+                assert!(command(map(&offline, "prontera.gat", [57,183])).await["routePortal"].is_null());
+                assert!(offline.hunt(id, &json!(true), &portals).is_err());
+                assert_eq!(exchange(&offline, &json!({"event":"character","ticket":ticket,
+                    "character":{"name":"Teste","hp":80,"hpMax":100,"saleInventory":[4066],"zeny":zeny}}
+                ).to_string(), false).status(), StatusCode::NO_CONTENT);
+                assert_eq!(offline.hunt(id, &json!(true), &portals).unwrap()["autoSelling"], true);
+                assert_eq!(command(map(&offline, "prontera.gat", [57,183])).await["routePortal"], json!([3,4]));
+                assert_eq!(command(map(&offline, "field.gat", [8,9])).await["hunt"], true);
+                assert!(offline.read_sale_checkpoint(id).unwrap().is_none());
+            } else {
+                offline.0.lock().unwrap().get_mut(id).unwrap().auto_sale_trip.as_mut().unwrap().deadline = Instant::now();
+                assert!(command(map(&offline, "prontera.gat", [57,183])).await["autoSale"].is_null());
+                offline = Offline::new(root.clone());
+                assert!(command(map(&offline, "prontera.gat", [57,183])).await["autoSale"].is_null());
+                let state = offline.status(id).unwrap();
+                assert_eq!(state["saleUncertain"], true);
+                assert_eq!(state["hunting"], false);
+                assert!(offline.sell_now(id, &portals).is_err());
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn emergency_uses_verified_escape_once_and_waits_for_the_city() {
+        let root = std::env::temp_dir().join(format!("crowerro-emergency-{}-{}", std::process::id(), now_ms()));
+        let offline = Offline::new(root.clone());
+        let portals = crate::maps::Portals::default();
+        let id = "1";
+        let ticket = "e".repeat(64);
+        let profile = serde_json::from_value(json!({"name":"Teste","login":"local","password":"local","mode":"slot","character":1})).unwrap();
+        offline.launch(id, &ticket, profile).unwrap();
+        assert_eq!(exchange(&offline, &json!({"event":"claim","ticket":ticket}).to_string(), false).status(), StatusCode::OK);
+        let checkpoint = AutoSaleTrip {
+            id: 55, origin: "field".into(), steps: HashMap::new(), items: vec![931],
+            phase: SalePhase::Return, deadline: Instant::now() + Duration::from_secs(60),
+            before_sale: Some((0, 100, vec![931])), pending_shortcut: None, reconciles_after_restart: false,
+        };
+        let pulse = |map: &str, hp: u64, proof: Value, healing_failed: bool| {
+            super::exchange(&offline, &json!({"event":"map","profileId":id,"ticket":ticket,"map":map,
+                "position":[18,52],"hp":hp,"maxHp":100,"underAttack":true,"healingFailed":healing_failed,
+                "emergency":proof}).to_string(), false, &portals)
+        };
+        async fn reply(response: Response) -> Value {
+            assert_eq!(response.status(), StatusCode::OK);
+            serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 8192).await.unwrap()).unwrap()
+        }
+        reply(pulse("prontera.gat", 100, Value::Null, false)).await;
+        assert_eq!(offline.hunt(id, &json!(true), &portals).unwrap_err().0, "EMERGENCY_NOT_READY");
+        reply(pulse("field.gat", 72, verified_test_escape(), false)).await;
+        offline.save_sale_checkpoint(id, &ticket, &checkpoint).unwrap();
+        offline.0.lock().unwrap().get_mut(id).unwrap().auto_sale_trip = Some(checkpoint);
+        let emergency = reply(pulse("field.gat", 72, verified_test_escape(), true)).await;
+        assert_eq!(emergency["emergencyUse"], 2);
+        assert!(emergency["autoSale"].is_null());
+        assert_eq!(offline.status(id).unwrap()["emergencyStatus"], "waiting");
+        assert_eq!(offline.read_sale_checkpoint(id).unwrap().unwrap().trip.id, 55);
+        assert!(offline.read_sale_checkpoint(id).unwrap().unwrap().trip.phase == SalePhase::ReturnPaused);
+        assert!(reply(pulse("field.gat", 64, verified_test_escape(), true)).await["emergencyUse"].is_null());
+        assert_eq!(exchange(&offline, &json!({"event":"emergencyResult","ticket":ticket,
+            "map":"field.gat","dispatched":false}).to_string(), false).status(), StatusCode::NO_CONTENT);
+        assert_eq!(offline.status(id).unwrap()["emergencyStatus"], "failed");
+        assert!(reply(pulse("field.gat", 48, verified_test_escape(), true)).await["emergencyUse"].is_null());
+        assert_eq!(offline.status(id).unwrap()["emergencyStatus"], "failed");
+        reply(pulse("prontera.gat", 48, Value::Null, true)).await;
+        assert_eq!(offline.status(id).unwrap()["emergencyStatus"], "sheltered");
+        assert_eq!(offline.hunt(id, &json!(true), &portals).unwrap_err().0, "EMERGENCY_NOT_READY");
+        assert!(offline.read_sale_checkpoint(id).unwrap().unwrap().trip.phase == SalePhase::ReturnPaused);
+        reply(pulse("prontera.gat", 80, verified_test_escape(), false)).await;
+        assert_eq!(exchange(&offline, &json!({"event":"character","ticket":ticket,
+            "character":{"name":"Teste","hp":80,"hpMax":100,"zeny":188,"saleInventory":[4066]}}
+        ).to_string(), false).status(), StatusCode::NO_CONTENT);
+        offline.hunt(id, &json!(true), &portals).unwrap();
+        assert_eq!(reply(pulse("field.gat", 55, verified_test_escape(), false)).await["emergencyUse"], 2);
+        assert_eq!(exchange(&offline, &json!({"event":"emergencyResult","ticket":ticket,
+            "map":"field.gat","dispatched":true}).to_string(), false).status(), StatusCode::NO_CONTENT);
+        assert_eq!(offline.status(id).unwrap()["emergencyStatus"], "waiting");
+        offline.0.lock().unwrap().get_mut(id).unwrap().emergency_deadline = Some(Instant::now());
+        assert!(reply(pulse("field.gat", 40, verified_test_escape(), true)).await["emergencyUse"].is_null());
+        assert_eq!(offline.status(id).unwrap()["emergencyStatus"], "failed");
+        assert!(!offline.status(id).unwrap()["hunting"].as_bool().unwrap());
+        assert!(offline.read_sale_checkpoint(id).unwrap().unwrap().trip.phase == SalePhase::ReturnPaused);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1461,6 +2345,18 @@ mod tests {
         };
         map("test.gat");
         offline.hunt(id, &json!(true), &portals).unwrap();
+        let stalled = |name: &str| exchange(&offline, &json!({
+            "event":"routeStalled","profileId":id,"ticket":ticket,
+            "map":name,"position":[1,2],"reason":"input_blocked",
+        }).to_string(), false).status();
+        assert_eq!(stalled("intermediate.gat"), StatusCode::CONFLICT);
+        assert_eq!(stalled("test.gat"), StatusCode::NO_CONTENT);
+        map("test.gat");
+        let state = offline.status(id).unwrap();
+        assert!(state["huntDestination"].is_null());
+        assert_eq!(state["routeFailure"], "Rota travada em test (1, 2): o cliente não liberou o movimento.");
+        offline.hunt(id, &json!(true), &portals).unwrap();
+        assert!(offline.status(id).unwrap()["routeFailure"].is_null());
         map("intermediate.gat");
         let state = offline.status(id).unwrap();
         assert_eq!(state["hunting"], false);
@@ -1585,6 +2481,64 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_uses_fresh_weight_and_current_map_before_selecting_a_routine() {
+        let root = std::env::temp_dir().join(format!("crowerro-resume-weight-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir_all(root.join("npc/re")).unwrap();
+        fs::write(root.join("npc/scripts_warps.conf"), "npc: npc/test.txt").unwrap();
+        fs::write(root.join("npc/re/scripts_warps.conf"), "").unwrap();
+        fs::write(root.join("npc/test.txt"), "prontera,3,4,0\twarp\tfirst\t1,1,field,8,9").unwrap();
+        let portals = crate::maps::Portals::load(&root, &["prontera".into(), "field".into()].into()).unwrap();
+        let id = "1";
+        let ticket = "f".repeat(64);
+        fs::write(root.join("1.destino-caca.json"), r#""field""#).unwrap();
+        fs::write(root.join("1.auto-sale.json"), r#"{"enabled":true,"threshold":60,"slot":2}"#).unwrap();
+        fs::write(root.join("1.map-rules.json"), json!({"field":{"rules":{
+            "1001":{"sell":{"931":true,"4066":false}}
+        }}}).to_string()).unwrap();
+        let profile = serde_json::from_value(json!({"name":"Teste","login":"local","password":"local","mode":"slot","character":1})).unwrap();
+        let map = |offline: &Offline, name: &str| {
+            super::exchange(offline, &json!({"event":"map","profileId":id,"ticket":ticket,
+                "map":name,"position":[57,183],"hp":90,"maxHp":100,"emergency":verified_test_escape()}).to_string(), false, &portals).status()
+        };
+        let stats = |offline: &Offline, weight: u64| {
+            assert_eq!(exchange(offline, &json!({"event":"character","ticket":ticket,
+                "character":{"name":"Teste","weight":weight,"weightMax":100,"saleInventory":[931,4066],"zeny":100}}
+            ).to_string(), false).status(), StatusCode::NO_CONTENT);
+        };
+        let mut offline = Offline::new(root.clone());
+        offline.launch(id, &ticket, profile).unwrap();
+        assert_eq!(exchange(&offline, &json!({"event":"claim","ticket":ticket}).to_string(), false).status(), StatusCode::OK);
+        assert_eq!(map(&offline, "field.gat"), StatusCode::OK);
+        offline.hunt(id, &json!(true), &portals).unwrap();
+        offline = Offline::new(root.clone());
+        assert_eq!(map(&offline, "prontera.gat"), StatusCode::OK);
+        let state = offline.status(id).unwrap();
+        assert_eq!(state["resumePending"], true);
+        assert_eq!(state["hunting"], false);
+        assert!(state["huntDestination"].is_null());
+        stats(&offline, 20);
+        assert_eq!(map(&offline, "prontera.gat"), StatusCode::OK);
+        assert_eq!(offline.status(id).unwrap()["huntDestination"], "field");
+        assert_eq!(map(&offline, "field.gat"), StatusCode::OK);
+        assert_eq!(offline.status(id).unwrap()["hunting"], true);
+
+        offline = Offline::new(root.clone());
+        assert_eq!(map(&offline, "prontera.gat"), StatusCode::OK);
+        stats(&offline, 60);
+        assert_eq!(map(&offline, "prontera.gat"), StatusCode::OK);
+        assert_eq!(offline.status(id).unwrap()["hunting"], false);
+        let sale = offline.read_sale_checkpoint(id).unwrap().unwrap();
+        assert_eq!(sale.trip.origin, "field");
+        assert_eq!(sale.trip.items, [931]);
+        assert!(sale.trip.phase == SalePhase::Selling);
+        offline = Offline::new(root.clone());
+        assert_eq!(map(&offline, "prontera.gat"), StatusCode::OK);
+        assert_eq!(offline.status(id).unwrap()["resumePending"], false);
+        assert_eq!(offline.read_sale_checkpoint(id).unwrap().unwrap().trip.id, sale.trip.id);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn reconnects_only_the_matching_client_and_preserves_stop() {
         let root = std::env::temp_dir().join(format!(
             "crowerro-recovery-{}-{}",
@@ -1615,8 +2569,10 @@ mod tests {
         offline.hunt("2", &json!(false), &crate::maps::Portals::default()).unwrap();
         assert_eq!(heartbeat(&offline, "1", &first, 4), StatusCode::OK);
         assert_eq!(heartbeat(&offline, "2", &second, 8), StatusCode::OK);
+        assert_eq!(offline.status("1").unwrap()["hunting"], false);
+        assert_eq!(offline.status("1").unwrap()["resumePending"], true);
         let stats = json!({"event": "character", "ticket": first,
-            "character": {"name": "Aprendiz", "baseLevel": 5, "zeny": 100}});
+            "character": {"name": "Aprendiz", "baseLevel": 5, "zeny": 100,"weight":20,"weightMax":100}});
         assert_eq!(
             exchange(&offline, &stats.to_string(), false).status(),
             StatusCode::NO_CONTENT

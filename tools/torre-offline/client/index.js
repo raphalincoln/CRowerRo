@@ -67,6 +67,9 @@ function connect(ticket, api) {
   const route = [[1, 0], [0, 1], [-1, 0], [0, 1], [1, 0], [0, -1], [-1, 0], [0, -1]];
   let leg = 0;
   let stepsOnLeg = 0;
+  let patrolOrigin = null;
+  let patrolWalk = null;
+  const blockedPatrolCells = new Set();
   let fighting = null;
   let strategyRun = null;
   const pickupSupported = api.groundItems?.supported() === true;
@@ -91,7 +94,12 @@ function connect(ticket, api) {
   let nextPeriodicDispatch = 0;
   let nextHealAt = 0;
   let healAttempt = null;
+  let healFailures = 0;
+  let emergencySlot;
+  let emergencyEvidence;
+  let lastIncomingDamage = -Infinity;
   let healingRule = null;
+  let pendingSaleResult = null;
   let healingTimer;
   let logQueue = Promise.resolve();
   const log = (source, message, severity = 'INFO') => {
@@ -108,12 +116,19 @@ function connect(ticket, api) {
     nextCharacterRead = performance.now() + 4000;
     try {
       const reply = await api.server.request('torrechar', 'stats');
-      const [name, className, ...values] = reply.split('|');
+      const [name, className, ...fields] = reply.split('|');
+      const values = fields.slice(0, 15);
+      const [saveMap, wingStock] = fields.slice(15);
       const numbers = values.map(Number);
       if (!name || !className || values.length !== 15 ||
           values.some((value, index) => value === '' || !Number.isFinite(numbers[index]) || numbers[index] < 0)) return;
       const [baseLevel, jobLevel, baseExp, nextBaseExp, jobExp, nextJobExp, weight, weightMax,
         items, itemUnits, zeny, hp, hpMax, sp, spMax] = numbers;
+      if (!stopped) emergencyEvidence = {
+        saveMap: saveMap?.replace(/\.gat$/, ''),
+        stock: Number(wingStock),
+        expires: performance.now() + 10000,
+      };
       if (!stopped) await report('character', { character: {
         name, className, baseLevel, jobLevel, baseExp: nextBaseExp ? baseExp / nextBaseExp : null,
         jobExp: nextJobExp ? jobExp / nextJobExp : null, weight: weight / 10,
@@ -129,25 +144,37 @@ function connect(ticket, api) {
 
   function heal(rule) {
     const { player } = api.snapshot();
+    if (!rule?.enabled || !player || player.hp <= 0 || player.maxHp <= 0) return;
     const now = performance.now();
+    if (player.hp * 100 >= player.maxHp * rule.threshold) {
+      healAttempt = null;
+      healFailures = 0;
+      return;
+    }
     if (healAttempt) {
-      if (player?.hp > healAttempt.hp) {
+      if (player.hp - healAttempt.hp >= Math.max(1, Math.ceil(player.maxHp * 0.02))) {
         log('cura', `HP subiu de ${healAttempt.hp} para ${player.hp} após ${healAttempt.key}.`);
         healAttempt = null;
+        healFailures = 0;
       } else if (now >= healAttempt.deadline) {
-        log('cura', `O jogo não informou aumento de HP após ${healAttempt.key}. Confira a poção no atalho.`, 'WARN');
+        healFailures++;
+        log('cura', healFailures === 3
+          ? `Cura por ${healAttempt.key} pausada: três tentativas sem recuperação suficiente.`
+          : `O jogo não informou recuperação suficiente após ${healAttempt.key}.`, 'WARN');
         healAttempt = null;
-      }
+      } else return;
     }
-    if (!rule?.enabled || !player || player.hp <= 0 || player.maxHp <= 0 ||
-        player.hp * 100 >= player.maxHp * rule.threshold || now < nextHealAt) return;
+    if (healFailures >= 3 || now < nextHealAt) return;
     nextHealAt = now + 1000;
     const key = `F${rule.slot + 1}`;
     if (api.actions.perform('shortcut', { index: rule.slot })) {
       healAttempt ??= { hp: player.hp, key, deadline: now + 3000 };
       log('cura', `Acionou ${key} com HP ${player.hp}/${player.maxHp}.`);
     } else {
-      log('cura', `O cliente não conseguiu acionar ${key}.`, 'WARN');
+      healFailures++;
+      log('cura', healFailures === 3
+        ? `Cura por ${key} pausada: o cliente recusou três tentativas.`
+        : `O cliente não conseguiu acionar ${key}.`, 'WARN');
     }
   }
 
@@ -157,6 +184,9 @@ function connect(ticket, api) {
     strategyRun = null;
     huntProgress = null;
     portalEscape = null;
+    patrolWalk = null;
+    patrolOrigin = null;
+    blockedPatrolCells.clear();
     clearTimeout(periodicTimer);
     periodicShortcuts.clear();
     pendingDrops.length = 0;
@@ -304,11 +334,11 @@ function connect(ticket, api) {
     log('caça', 'Confirmou o destino aleatório do Teleporte.');
   }
 
-  async function tryEmptyShortcut(rule, hasMonsters) {
+  async function tryEmptyShortcut(rule) {
     if (!rule?.enabled || emptyCheckRunning) return false;
     emptyCheckRunning = true;
     try {
-      if (hasMonsters || stopped || !huntActive || !api.input.state().canMove) {
+      if (stopped || !huntActive || !api.input.state().canMove) {
         withoutMonsterSince = null;
         return false;
       }
@@ -324,7 +354,7 @@ function connect(ticket, api) {
         return false;
       }
       withoutMonsterSince = null;
-      log('caça', `Acionou ${key} sem monstros nas proximidades.`);
+      log('caça', `Acionou ${key} sem conseguir atacar um alvo.`);
       return true;
     } catch {
       withoutMonsterSince = null;
@@ -426,16 +456,16 @@ function connect(ticket, api) {
     });
     if (response.status === 409) return { handled: true };
     if (!response.ok) throw new Error('O Core não retornou uma decisão de caça.');
-    const { target, hasMonsters } = await response.json();
+    const { target } = await response.json();
     if (stopped || !huntActive || mapSession !== requestHuntPoll || !api.input.state().canMove) return { handled: true };
     if (target?.action === 'hold') {
       if (fighting?.id === target.id) fighting.position = target.position;
       return { handled: true };
     }
     if (target?.action !== 'strategy' || strategyRun?.id !== target.id) strategyRun = null;
-    if (!target) return { handled: false, hasMonsters };
+    if (!target) return { handled: false };
     if (target.action === 'strategy') {
-      return { handled: await runStrategy(target), hasMonsters };
+      return { handled: await runStrategy(target) };
     }
     if (!pickupSupported && !warnedPickup) {
       log('coleta', 'Este cliente ainda não expõe a coleta por item. Os drops ficam no chão.', 'WARN');
@@ -446,7 +476,7 @@ function connect(ticket, api) {
       fighting = { id: target.id, type: target.type, position: target.position, loot: target.rule?.loot,
         retryAt: performance.now() + 4000 };
     }
-    return { handled: accepted.trim() === '1', hasMonsters };
+    return { handled: accepted.trim() === '1' };
   }
 
   function avoidPortals(areas, canMove) {
@@ -507,12 +537,34 @@ function connect(ticket, api) {
       return;
     }
     if (decision.handled) {
+      patrolWalk = null;
       withoutMonsterSince = null;
       lastHuntWarning = '';
       return;
     }
     fighting = null;
-    if (await tryEmptyShortcut(rule, decision.hasMonsters) || stopped || !huntActive) return;
+    if (await tryEmptyShortcut(rule) || stopped || !huntActive) return;
+    const cell = position();
+    if (api.navigation?.walkTo) {
+      const previousCell = cell && patrolOrigin
+        && cell.some((value, index) => value !== patrolOrigin[index]) ? patrolOrigin : null;
+      if (previousCell) {
+        log('mapa', `Andou para (${cell.join(', ')}) procurando monstros.`);
+        blockedPatrolCells.clear();
+        patrolWalk = null;
+      } else if (patrolWalk) {
+        if (performance.now() < patrolWalk.deadline) return;
+        blockedPatrolCells.add(patrolWalk.destination.join(','));
+        patrolWalk = null;
+      }
+      patrolOrigin = cell;
+      // Ask the client for a reachable destination before trying to walk into a wall.
+      const direction = portalDirections.findIndex(([dx, dy]) => dx === route[leg][0] && dy === route[leg][1]);
+      const destination = findHuntWalk(cell, portalAreas, [8, 4, 2], direction, previousCell, blockedPatrolCells);
+      if (destination) patrolWalk = { destination, deadline: performance.now() + 300 };
+      leg = (leg + 1) % route.length;
+      return;
+    }
     const moved = await walk(route[leg], false);
     if (moved) {
       const [x, y] = position();
@@ -524,18 +576,16 @@ function connect(ticket, api) {
       leg = (leg + 1) % route.length;
       stepsOnLeg = 0;
     }
-    if (!moved && huntActive && !stopped) {
-      findHuntWalk(position(), portalAreas, [8, 4], leg);
-    }
   }
 
-  function findHuntWalk(cell, portalAreas, distances, directionOffset, previousCell) {
+  function findHuntWalk(cell, portalAreas, distances, directionOffset, previousCell, blocked) {
     if (!cell) return null;
     const [x, y] = cell;
     for (const distance of distances) {
       for (let index = 0; index < portalDirections.length; index++) {
         const [dx, dy] = portalDirections[(index + directionOffset) % portalDirections.length];
         const next = [x + dx * distance, y + dy * distance];
+        if (blocked?.has(next.join(','))) continue;
         if (previousCell && Math.max(Math.abs(next[0] - previousCell[0]), Math.abs(next[1] - previousCell[1])) <= 4) continue;
         const nearPortal = portalAreas.some(([px, py, rx, ry]) => {
           const clearance = ([cx, cy]) => Math.max(Math.abs(cx - px) - rx, Math.abs(cy - py) - ry);
@@ -548,6 +598,76 @@ function connect(ticket, api) {
       }
     }
     return null;
+  }
+
+  function leavePortalArea(cell, area, portalAreas, skipped) {
+    const [px, py, rx, ry] = area;
+    const exits = [[px - rx - 1, cell[1]], [px + rx + 1, cell[1]],
+      [cell[0], py - ry - 1], [cell[0], py + ry + 1]];
+    exits.sort((a, b) => Math.abs(cell[0] - a[0]) + Math.abs(cell[1] - a[1])
+      - Math.abs(cell[0] - b[0]) - Math.abs(cell[1] - b[1]));
+    return exits.find(next => !skipped.has(next.join(',')) && !portalAreas.some(([x, y, xRange, yRange]) =>
+      Math.abs(next[0] - x) <= xRange && Math.abs(next[1] - y) <= yRange
+    ) && api.navigation?.walkTo(...next));
+  }
+
+  function routeWalker(map) {
+    let progress;
+    return async function advance(command) {
+      const target = command.routePortal;
+      const cell = position();
+      if (!Array.isArray(target) || command.walk || command.attack || !cell) {
+        progress = null;
+        return;
+      }
+      const range = command.routeRange ?? 0;
+      const key = [...target, range].join(',');
+      const now = performance.now();
+      const distance = Math.max(Math.abs(cell[0] - target[0]), Math.abs(cell[1] - target[1]));
+      if (progress?.key !== key) {
+        progress = { key, distance, at: now, attempts: 0, visited: new Set(), waypoints: new Set() };
+      }
+      const state = progress;
+      const cellKey = cell.join(',');
+      state.visited.add(cellKey);
+      if (distance < state.distance || state.visited.size >= 10) {
+        state.distance = Math.min(state.distance, distance);
+        state.at = now;
+        state.attempts = 0;
+        state.visited.clear();
+        state.waypoints.clear();
+      }
+      if (state.detour && (now >= state.detour.until || cellKey === state.detour.cell)) state.detour = null;
+      const canMove = api.input.state().canMove;
+      if (now - state.at >= (state.attempts ? 8000 : 10000)) {
+        if (state.attempts >= 2) {
+          await report('routeStalled', {
+            map, position: cell, portal: target,
+            reason: !canMove ? 'input_blocked' : distance <= range ? 'no_crossing'
+              : state.accepted ? 'no_progress' : 'unreachable',
+          });
+          return;
+        }
+        state.attempts++;
+        state.at = now;
+        const areas = command.portalAreas ?? [];
+        const portal = range === 0 && areas.find(([x, y, rx, ry]) =>
+          x === target[0] && y === target[1] && Math.abs(cell[0] - x) <= rx && Math.abs(cell[1] - y) <= ry);
+        const point = canMove && (portal
+          ? leavePortalArea(cell, portal, areas, state.waypoints)
+          : findHuntWalk(cell, areas, [6, 3], state.attempts === 1 ? 0 : 2, null, state.waypoints));
+        if (point) {
+          const waypoint = point.join(',');
+          state.waypoints.add(waypoint);
+          state.detour = { cell: waypoint, until: now + 3000 };
+        }
+        await report('routeRetry', { map, position: cell, attempt: state.attempts });
+        if (point) return;
+      }
+      if (canMove && !state.detour) {
+        state.accepted = api.navigation?.walkTo(...target, range) === true;
+      }
+    };
   }
 
   function recoverStalledHunt(portalAreas) {
@@ -669,6 +789,9 @@ function connect(ticket, api) {
     teleportUntil = 0;
     leg = 0;
     stepsOnLeg = 0;
+    patrolOrigin = null;
+    patrolWalk = null;
+    blockedPatrolCells.clear();
     portalEscape = null;
     huntProgress = null;
     let wakeTimer;
@@ -684,13 +807,23 @@ function connect(ticket, api) {
     }
     queueHuntPoll.cancel = () => clearTimeout(wakeTimer);
     requestHuntPoll = queueHuntPoll;
+    let savePointRequested = false;
+    const advanceRoute = routeWalker(name);
     async function poll() {
       if (polling || stopped || requestHuntPoll !== queueHuntPoll) return;
       polling = true;
       wakePending = false;
       try {
+        const { player } = api.snapshot();
+        const emergency = emergencyEvidence?.expires > performance.now()
+          && Number.isInteger(emergencySlot)
+          && api.actions.perform('shortcut:verify-emergency', { index: emergencySlot })
+          ? { slot: emergencySlot, saveMap: emergencyEvidence.saveMap, stock: emergencyEvidence.stock }
+          : undefined;
         const response = await exchange('map', {
           profileId, map: name, position: position(), huntStuck: huntProgress?.stuck === true,
+          hp: player?.maxHp > 0 ? player.hp : undefined, maxHp: player?.maxHp,
+          emergency, underAttack: performance.now() - lastIncomingDamage < 3000, healingFailed: healFailures >= 3,
         });
         if (requestHuntPoll !== queueHuntPoll) return;
         if (!response.ok || stopped) {
@@ -700,19 +833,38 @@ function connect(ticket, api) {
           return;
         }
         const command = await response.json();
+        emergencySlot = command.emergencySlot;
+        if (pendingSaleResult) {
+          const receipt = pendingSaleResult;
+          const result = await report('autoSaleResult', receipt);
+          if (result && (result.ok || result.status === 409) && pendingSaleResult === receipt) {
+            pendingSaleResult = null;
+          }
+        }
         if (command.hunt === true) {
           huntActive = true;
           if (!huntProgress?.stuck) updatePeriodic(command.periodicShortcuts ?? []);
         } else stopHunt();
+        if (Number.isInteger(command.emergencyUse)) {
+          const dispatched = api.actions.perform('shortcut:emergency', { index: command.emergencyUse }) === true;
+          await report('emergencyResult', { map: name, dispatched });
+        }
+        if (!command.returnToSavePoint) savePointRequested = false;
+        if (command.returnToSavePoint && !savePointRequested) {
+          const escape = api.components.current().find(({ name }) => name === 'Escape');
+          const button = escape?.root?.querySelector('.savepoint');
+          if (button && button.getClientRects().length) {
+            savePointRequested = true;
+            button.click();
+          }
+        }
         if (Number.isInteger(command.townShortcut)) {
           const slot = command.townShortcut;
           if (!api.actions.perform('shortcut', { index: slot })) {
             log('rotina', `O cliente não conseguiu acionar F${slot + 1}.`, 'WARN');
           }
         }
-        if (Array.isArray(command.routePortal) && !command.walk && !command.attack) {
-          api.navigation?.walkTo(...command.routePortal, command.routeRange);
-        }
+        await advanceRoute(command);
         if (Array.isArray(command.autoSale?.items)) {
           let result;
           try {
@@ -720,9 +872,10 @@ function connect(ticket, api) {
           } catch {
             result = null;
           }
-          if (!stopped) await report('autoSaleResult', {
+          if (!stopped) pendingSaleResult = {
             saleId: command.autoSale.id, count: result?.ok ? result.count : 0,
-          });
+            reason: result?.reason,
+          };
         }
         if (command.talkToFlorist && !api.navigation?.talkAt(58, 182)) {
           log('rotina', 'O cliente não conseguiu abrir a loja da Florista Mel.', 'WARN');
@@ -777,6 +930,7 @@ function connect(ticket, api) {
       const action = hit.skill ? `Usou habilidade #${hit.skill} em` : 'Atacou';
       log('combate', `${action} ${name} · ${hit.amount} de dano.`);
     } else if (player?.id === hit.target) {
+      lastIncomingDamage = performance.now();
       const name = hit.name || (target?.id === hit.source && target.name) || `inimigo #${hit.source}`;
       log('combate', `Recebeu ${hit.amount} de dano de ${name}.`);
     }

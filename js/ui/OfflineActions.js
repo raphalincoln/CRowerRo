@@ -37,6 +37,7 @@ export async function mountOfflineActions(profileId) {
     'offline.emptyShortcut': ['hunt-setting-3', rule => rule.enabled],
     'offline.periodicShortcuts': ['hunt-setting-4', rules => rules.some(rule => rule.enabled)],
     'offline.autoSale': ['hunt-setting-5', rule => rule.enabled],
+    'offline.deathRecovery': ['hunt-death', rule => rule.automatic],
   };
   function showSavedHuntState(command, config) {
     const setting = savedHuntStates[command];
@@ -67,6 +68,29 @@ export async function mountOfflineActions(profileId) {
   const recovery = $('#offline-recovery');
   const recoverySubmit = recovery.querySelector('[type="submit"]');
   const recoveryStatus = recovery.querySelector('[role="status"]');
+  const death = $('#offline-death-recovery');
+  const deathSubmit = death.querySelector('[type="submit"]');
+  const deathStatus = death.querySelector('[role="status"]');
+  function renderDeathFields() {
+    death.elements.minHp.disabled = death.elements.mode.value === 'stop';
+  }
+  death.elements.mode.addEventListener('change', renderDeathFields);
+  renderDeathFields();
+  death.addEventListener('submit', async event => {
+    event.preventDefault();
+    deathSubmit.disabled = true;
+    try {
+      await saveConfig('offline.deathRecovery', { rule: {
+        automatic: death.elements.mode.value === 'resume',
+        minHp: death.elements.minHp.valueAsNumber,
+      } });
+      deathStatus.textContent = 'Configuração salva para este perfil.';
+    } catch (error) {
+      deathStatus.textContent = error.message;
+    } finally {
+      deathSubmit.disabled = false;
+    }
+  });
   const emptyShortcut = $('#offline-empty-shortcut');
   const emptyShortcutSubmit = emptyShortcut.querySelector('[type="submit"]');
   const emptyShortcutStatus = emptyShortcut.querySelector('[role="status"]');
@@ -78,6 +102,15 @@ export async function mountOfflineActions(profileId) {
   const sale = $('#offline-auto-sale');
   const saleSave = sale.querySelector('[type="submit"]');
   const saleStatus = sale.querySelector('[role="status"]');
+  const salePreview = sale.querySelector('[data-sale-preview]');
+  function updateSalePreview() {
+    const { enabled, threshold, slot } = sale.elements;
+    salePreview.textContent = !enabled.checked ? 'Venda automática desligada.'
+      : !threshold.validity.valid ? 'Informe um limite de peso entre 1% e 100%.'
+      : `Ao atingir ${threshold.valueAsNumber}% do peso máximo, use ${slot.selectedOptions[0].text} para ir à Florista Mel. Venda os itens marcados como “Vender no NPC” e volte à caçada.`;
+  }
+  sale.addEventListener('input', updateSalePreview);
+  updateSalePreview();
   sale.addEventListener('submit', async event => {
     event.preventDefault();
     saleSave.disabled = true;
@@ -94,10 +127,19 @@ export async function mountOfflineActions(profileId) {
       saleSave.disabled = false;
     }
   });
-  const town = $('#offline-town');
-  const townSubmit = town.querySelector('[type="submit"]');
-  const townStatus = town.querySelector('[role="status"]');
-  const returnHunt = $('#offline-return-hunt');
+  const sellNow = $('#offline-sell-now');
+  const sellNowSubmit = sellNow.querySelector('[type="submit"]');
+  const sellNowStatus = sellNow.querySelector('[role="status"]');
+  const saleViews = [...$('#hunt-setting-5').querySelectorAll('.sale-views button')];
+  for (const button of saleViews) {
+    button.addEventListener('click', () => {
+      for (const view of saleViews) {
+        const selected = view === button;
+        view.setAttribute('aria-pressed', String(selected));
+        document.getElementById(view.getAttribute('aria-controls')).hidden = !selected;
+      }
+    });
+  }
   const eventConsole = new EventConsole($('.panel--console'));
   const characterPanel = new CharacterPanel($('#char-panel'));
   const log = (severity, message, source) => eventConsole.log(severity, message, source);
@@ -311,10 +353,10 @@ export async function mountOfflineActions(profileId) {
     const huntStuck = hunting && session.huntStuck;
     const traveling = online && session.huntDestination;
     const selling = online && session.autoSelling;
-    const pendingHunt = !online && session.hunting;
-    townSubmit.disabled = !online || busy || selling;
-    returnHunt.disabled = !online || busy || selling;
-    status.textContent = online ? (selling ? 'AUTO VENDAS' : traveling ? 'EM DESLOCAMENTO' : huntStuck ? 'CAÇA TRAVADA' : hunting ? 'CAÇA ATIVA' : 'NO MAPA')
+    const pendingHunt = Boolean(session.resumePending || (!online && session.hunting));
+    sellNowSubmit.disabled = !online || busy || selling || Boolean(traveling) || session.saleUncertain
+      || session.characterDead || session.deathRecovering;
+    status.textContent = online ? (session.deathRecovering ? 'RECUPERANDO APÓS MORTE' : session.characterDead ? 'PERSONAGEM MORTO' : session.emergencyStatus === 'failed' ? 'FUGA NÃO CONFIRMADA' : session.emergencyStatus === 'waiting' ? 'SAÍDA DE EMERGÊNCIA' : session.saleUncertain ? 'VENDA INCERTA' : session.safetyReady === false ? 'SAÍDA NÃO VERIFICADA' : selling ? 'AUTO VENDAS' : traveling ? 'EM DESLOCAMENTO' : pendingHunt ? 'CONFERINDO RETOMADA' : session.routeFailure ? 'ROTA PAUSADA' : huntStuck ? 'CAÇA TRAVADA' : hunting ? 'CAÇA ATIVA' : 'NO MAPA')
       : session?.state === 'closed' ? (session.recoverable && session.automaticRecovery
         ? 'AGUARDANDO CLIENTE' : 'SESSÃO ENCERRADA')
         : session?.state === 'reconnecting' ? 'RECONECTANDO'
@@ -324,7 +366,7 @@ export async function mountOfflineActions(profileId) {
     $('#t-link').dataset.link = online ? 'connected' : 'down';
     $('#t-link').textContent = online ? 'OK' : 'INATIVA';
     $('#meta-state').textContent = status.textContent;
-    $('#meta-reason').textContent = online ? (selling ? 'Venda e retorno em andamento' : traveling ? 'Destino: ' + traveling : huntStuck ? 'Sem progresso após duas tentativas de deslocamento' : hunting ? 'Caça em execução' : 'Aguardando comando')
+    $('#meta-reason').textContent = online ? (session.saleUncertain ? 'Confira o inventário e os zenys. Nenhuma nova venda será enviada.' : session.routeFailure ?? (session.safetyReady === false ? 'Confirme uma Asa de Borboleta no atalho configurado e o ponto salvo em Prontera.' : selling ? 'Venda e retorno em andamento' : traveling ? 'Destino: ' + traveling : huntStuck ? 'Sem progresso após duas tentativas de deslocamento' : hunting ? 'Caça em execução' : 'Aguardando comando'))
       : session.message ?? 'Aguardando o cliente';
     $('#map-stats').textContent = online ? session.map : '—';
     terrain.update(online ? session.map : null, canWalk ? session.position : null, canWalk && !hunting && !traveling && !selling && !busy);
@@ -341,8 +383,10 @@ export async function mountOfflineActions(profileId) {
       email: stale ? `${profileLabel} · Dados desatualizados` : profileLabel,
       source: 'offline',
     } });
-    hunt.disabled = busy || (!canWalk && !pendingHunt);
-    hunt.textContent = selling ? 'Cancelar Auto Vendas' : traveling ? 'Cancelar deslocamento' : pendingHunt ? 'Cancelar retomada da caça' : hunting ? 'Parar caça' : 'Iniciar caça';
+    const blockedStart = !hunting && !traveling && !selling && !pendingHunt && !session.deathRecovering
+      && (session.safetyReady === false || ['waiting', 'failed'].includes(session.emergencyStatus));
+    hunt.disabled = busy || blockedStart || session.saleUncertain || (!canWalk && !pendingHunt) || (session.characterDead && !session.deathRecovering);
+    hunt.textContent = session.deathRecovering ? 'Cancelar recuperação' : selling ? 'Cancelar Auto Vendas' : traveling ? 'Cancelar deslocamento' : pendingHunt ? 'Cancelar retomada da caça' : hunting ? 'Parar caça' : 'Iniciar caça';
     const combat = online && combatStatus[session.combat?.state];
     feedback.textContent = actionError || (online ? [
       combat && (session.combat.damage ? `${combat} (${session.combat.damage})` : combat),
@@ -394,7 +438,7 @@ export async function mountOfflineActions(profileId) {
     }
   }
 
-  hunt.addEventListener('click', () => send('offline.hunt', { enabled: !session.hunting && !session.huntDestination && !session.autoSelling }));
+  hunt.addEventListener('click', () => send('offline.hunt', { enabled: !session.hunting && !session.huntDestination && !session.autoSelling && !session.deathRecovering && !session.resumePending }));
   reconnect.addEventListener('click', () => send('offline.reconnect'));
   function addPeriodicRule({ id = crypto.randomUUID(), slot = 0, intervalMs = 1500, enabled = true, target = 'none' } = {}) {
     const row = document.createElement('fieldset');
@@ -442,28 +486,12 @@ export async function mountOfflineActions(profileId) {
       periodicSave.disabled = false;
     }
   });
-  returnHunt.addEventListener('click', () => send('offline.returnToHuntMap'));
-  town.addEventListener('submit', async event => {
+  sellNow.addEventListener('submit', async event => {
     event.preventDefault();
-    if (townSubmit.disabled) return;
-    busy = true;
-    render();
-    try {
-      const result = await request('offline.goToTown', {
-        profileId,
-        map: town.elements.map.value.trim().toLowerCase().replace(/\.gat$/, ''),
-        slot: Number(town.elements.slot.value),
-      });
-      townStatus.textContent = result.state === 'arrived'
-        ? 'O personagem já está no destino.'
-        : 'Comando enviado. Acompanhe a chegada no Fluxo de Eventos.';
-      await refresh();
-    } catch (error) {
-      townStatus.textContent = error.message;
-    } finally {
-      busy = false;
-      render();
-    }
+    if (sellNowSubmit.disabled) return;
+    sellNowStatus.textContent = 'Iniciando venda…';
+    sellNowStatus.textContent = await send('offline.sellNow')
+      ?? 'Venda iniciada. Acompanhe a viagem, a venda e o retorno no Fluxo de Eventos.';
   });
   emptyShortcut.addEventListener('submit', async event => {
     event.preventDefault();
@@ -552,8 +580,16 @@ export async function mountOfflineActions(profileId) {
       sale.elements.enabled.checked = rule.enabled;
       sale.elements.threshold.value = rule.threshold;
       sale.elements.slot.value = rule.slot;
+      updateSalePreview();
       saleSave.disabled = false;
     }).catch(error => { saleStatus.textContent = error.message; });
+    request('offline.deathRecovery', { profileId }).then(rule => {
+      showSavedHuntState('offline.deathRecovery', rule);
+      death.elements.mode.value = rule.automatic ? 'resume' : 'stop';
+      death.elements.minHp.value = rule.minHp;
+      renderDeathFields();
+      deathSubmit.disabled = false;
+    }).catch(error => { deathStatus.textContent = error.message; });
     request('offline.strategies', { profileId }).then(rules => strategies.load(rules))
       .catch(error => log('WARN', error.message, 'estratégia'));
     periodicRules.forEach(addPeriodicRule);

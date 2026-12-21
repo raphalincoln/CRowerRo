@@ -1000,6 +1000,23 @@ dialog [data-close-setting] { margin-top: 12px; }
 .tower-dialog [role="status"]:empty { display: none; }
 .tower-dialog .dialog-manual { margin-top: 16px; border-top: 1px solid var(--line); padding-top: 10px; }
 .tower-dialog .dialog-manual summary { cursor: pointer; }
+.sale-views, .sale-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.sale-views { margin-bottom: 14px; }
+.sale-views button[aria-pressed="true"] {
+  border-color: var(--cyan);
+  background: var(--cyan-dim);
+  color: var(--cyan);
+}
+.tower-dialog .sale-help { margin: 0; }
+.tower-dialog .sale-save { align-items: center; justify-content: space-between; }
+.tower-dialog .sale-close { margin-top: 12px; }
+@media (max-width: 420px) {
+  .sale-fields { grid-template-columns: minmax(0, 1fr); }
+}
 .tower-dialog [data-periodic-list] { display: grid; gap: 8px; }
 .tower-dialog [data-rule-id] {
   display: grid;

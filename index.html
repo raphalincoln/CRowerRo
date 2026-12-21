@@ -314,6 +314,7 @@
         <button class="btn" type="button" data-open-setting="hunt-setting-3">Atalho sem monstros</button>
         <button class="btn" type="button" data-open-setting="hunt-setting-4">Atalhos periódicos</button>
         <button class="btn" type="button" data-open-setting="hunt-setting-5">Auto Vendas</button>
+        <button class="btn" type="button" data-open-setting="hunt-death">Ao morrer</button>
         <button class="btn" type="button" data-open-setting="offline-legacy-strategy">Variação Humana</button>
       </div>
       <form class="strategy" id="strategy-form" novalidate>
@@ -551,34 +552,50 @@
 
   </dialog>
   <dialog id="hunt-setting-5" class="strategy-editor tower-dialog glass" aria-labelledby="hunt-setting-5-title" aria-describedby="hunt-setting-5-title-description">
-    <header class="tower-dialog__header"><h2 id="hunt-setting-5-title">Auto Vendas</h2><p id="hunt-setting-5-title-description">Leve o personagem à Florista Mel quando o peso alcançar o limite e volte ao mapa de caça após vender.</p></header>
-    <p class="modal-note">Mudanças salvas entram em vigor após reiniciar a Torre e o jogo.</p>
+    <header class="tower-dialog__header"><h2 id="hunt-setting-5-title">Auto Vendas</h2><p id="hunt-setting-5-title-description">Configure a venda por peso ou envie um comando de viagem agora.</p></header>
+    <div class="sale-views" role="group" aria-label="Opções de Auto Vendas">
+      <button class="btn" type="button" aria-controls="offline-auto-sale" aria-pressed="true">Venda automática</button>
+      <button class="btn" type="button" aria-controls="offline-sell-now" aria-pressed="false">Venda manual</button>
+    </div>
     <form id="offline-auto-sale" class="lab-profile-form">
       <label class="hunt-toggle"><span class="hunt-toggle__label">Venda automática</span><span class="hunt-toggle__control"><input type="checkbox" role="switch" name="enabled" /><span class="hunt-toggle__track" aria-hidden="true"></span><span class="hunt-toggle__value" aria-hidden="true"><span>Desligado</span><span>Ligado</span></span></span></label>
-      <label>Ir à Florista Mel quando o peso atingir (%)
-        <input name="threshold" type="number" min="1" max="100" value="80" required /><small class="dialog-help">O limite se refere à capacidade máxima de carga do personagem.</small></label>
-      <label>Atalho da Asa de Borboleta
+      <p class="modal-note" data-sale-preview></p>
+      <div class="sale-fields">
+      <label>Limite de peso (%)
+        <input name="threshold" type="number" min="1" max="100" value="80" required /></label>
+      <label>Tecla da Asa de Borboleta
         <select name="slot"><option value="0">F1</option><option value="1">F2</option><option value="2" selected>F3</option><option value="3">F4</option><option value="4">F5</option><option value="5">F6</option><option value="6">F7</option><option value="7">F8</option><option value="8">F9</option></select>
       </label>
-      <p class="modal-note">A Torre vende somente os itens marcados como “Vender no NPC” no mapa de caça. A Asa de Borboleta precisa levar a Prontera.</p>
+      </div>
+      <p class="dialog-help sale-help">A Asa de Borboleta deve levar a Prontera.</p>
       <p class="muted" role="status"></p>
-      <div class="access-actions"><button class="btn" type="button" data-close-setting>Fechar</button><button class="btn btn--primary" type="submit" disabled>Salvar Auto Vendas</button></div>
+      <div class="access-actions sale-save"><small class="dialog-help">Reinicie a Torre e o jogo para aplicar.</small><button class="btn btn--primary" type="submit" disabled>Salvar configuração</button></div>
     </form>
-    <details class="dialog-manual">
-      <summary>Ações manuais</summary>
-      <p class="dialog-help">Os botões abaixo enviam comandos ao jogo na hora.</p>
-    <form id="offline-town" class="lab-profile-form">
-            <label>Código do mapa de destino
-              <input name="map" type="text" value="prontera" maxlength="32" required /><small class="dialog-help">Para ir à Florista Mel, use o código prontera.</small></label>
-            <label>Atalho da Asa de Borboleta
-              <select name="slot"><option value="0">F1</option><option value="1">F2</option><option value="2" selected>F3</option><option value="3">F4</option><option value="4">F5</option><option value="5">F6</option><option value="6">F7</option><option value="7">F8</option><option value="8">F9</option></select>
-            </label>
-            <button class="btn" type="submit" disabled>Ir à Florista Mel</button>
-            <button class="btn" id="offline-return-hunt" type="button" disabled>Voltar a gef_fild09</button>
-            <p class="muted" role="status"></p>
-          </form>
-    </details>
+    <form id="offline-sell-now" class="lab-profile-form" hidden>
+      <p class="dialog-help sale-help">Viaja até a Florista Mel, vende os itens marcados no mapa de caça e volta para retomar a caçada. Você pode vender com qualquer peso.</p>
+      <button class="btn btn--primary" type="submit" disabled>Vender Agora</button>
+      <p class="muted" role="status"></p>
+    </form>
+    <div class="access-actions sale-close"><button class="btn" type="button" data-close-setting>Fechar</button></div>
 
+  </dialog>
+  <dialog id="hunt-death" class="strategy-editor tower-dialog glass" aria-labelledby="hunt-death-title">
+    <header class="tower-dialog__header"><h2 id="hunt-death-title">Ao morrer</h2><p>Escolha como a Torre reage à morte do personagem durante a caçada.</p></header>
+    <form id="offline-death-recovery" class="lab-profile-form">
+      <label>Ação
+        <select name="mode">
+          <option value="stop">Parar a caça</option>
+          <option value="resume">Voltar ao ponto salvo e retomar</option>
+        </select>
+      </label>
+      <label>HP mínimo para voltar à caça (%)
+        <input name="minHp" type="number" min="1" max="100" value="80" required />
+        <small class="dialog-help">A Torre usa a configuração de Cura por atalho e depois segue para o destino configurado em Destino da caça.</small>
+      </label>
+      <p class="modal-note">Duas mortes em cinco minutos interrompem a retomada. Reinicie a Torre e o jogo para aplicar mudanças.</p>
+      <p class="muted" role="status"></p>
+      <div class="access-actions"><button class="btn" type="button" data-close-setting>Fechar</button><button class="btn btn--primary" type="submit" disabled>Salvar configuração</button></div>
+    </form>
   </dialog>
   <dialog id="offline-legacy-strategy" class="strategy-editor tower-dialog glass" aria-labelledby="offline-legacy-strategy-title" aria-describedby="offline-legacy-strategy-title-description">
     <header class="tower-dialog__header"><h2 id="offline-legacy-strategy-title">Variação Humana</h2><p id="offline-legacy-strategy-title-description">Ajusta a variação do intervalo entre ações no simulador.</p></header>

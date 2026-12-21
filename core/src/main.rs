@@ -225,6 +225,7 @@ async fn dispatch(app: &App, message: &Command) -> Result<Value, (&'static str, 
             app.profiles.read(id)?;
             app.offline.auto_sale(id, message.args.get("rule"))
         }
+        "offline.sellNow" => app.offline.sell_now(required_profile(profile_id)?, &app.portals),
         "offline.strategies" => {
             let id = required_profile(profile_id)?;
             app.profiles.read(id)?;
@@ -266,6 +267,11 @@ async fn dispatch(app: &App, message: &Command) -> Result<Value, (&'static str, 
             let id = required_profile(profile_id)?;
             app.profiles.read(id)?;
             app.offline.reconnect(id)
+        }
+        "offline.deathRecovery" => {
+            let id = required_profile(profile_id)?;
+            app.profiles.read(id)?;
+            app.offline.death_recovery(id, message.args.get("rule"))
         }
         "offline.recovery" => {
             let id = required_profile(profile_id)?;

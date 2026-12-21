@@ -71,7 +71,8 @@ OnCharacter:
 		+ "|" + jobname(Class) + "|" + BaseLevel + "|" + JobLevel
 		+ "|" + BaseExp + "|" + NextBaseExp + "|" + JobExp + "|" + NextJobExp
 		+ "|" + Weight + "|" + MaxWeight + "|" + @inventorylist_count + "|" + .@units + "|" + Zeny
-		+ "|" + Hp + "|" + MaxHp + "|" + Sp + "|" + MaxSp;
+		+ "|" + Hp + "|" + MaxHp + "|" + Sp + "|" + MaxSp
+		+ "|" + getsavepoint(0) + "|" + countitem(602);
 	end;
 
 OnNPCKillEvent:
