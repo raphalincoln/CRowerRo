@@ -248,3 +248,7 @@ fn core_command(app: tauri::AppHandle, json: String) {
 3. Garanta a ordem: eventos e respostas pelo mesmo canal, na thread da UI.
 4. Abra com `?mock` para comparar o comportamento com o mock a qualquer momento.
 5. Use `bridge.on(type, fn)` (retorna a função de unsubscribe) para assinar novos eventos, e trate-os em `reduce()` em `store.js`.
+
+## Instalação em outro PC
+
+Siga o [tutorial da Torre com Ragnarok Offline no Windows](INSTALACAO-OFFLINE.md).
