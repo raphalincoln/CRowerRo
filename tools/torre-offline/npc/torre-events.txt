@@ -65,14 +65,18 @@ OnStop:
 OnCharacter:
 	getinventorylist;
 	.@units = 0;
-	for (.@i = 0; .@i < @inventorylist_count; ++.@i)
+	.@cards$ = "";
+	for (.@i = 0; .@i < @inventorylist_count; ++.@i) {
 		.@units += @inventorylist_amount[.@i];
+		if (getiteminfo(@inventorylist_id[.@i], ITEMINFO_TYPE) == IT_CARD)
+			.@cards$ += @inventorylist_id[.@i] + ",";
+	}
 	dispbottom "@@reply " + .@atcmd_parameters$[0] + " 1/1 " + strcharinfo(0)
 		+ "|" + jobname(Class) + "|" + BaseLevel + "|" + JobLevel
 		+ "|" + BaseExp + "|" + NextBaseExp + "|" + JobExp + "|" + NextJobExp
 		+ "|" + Weight + "|" + MaxWeight + "|" + @inventorylist_count + "|" + .@units + "|" + Zeny
 		+ "|" + Hp + "|" + MaxHp + "|" + Sp + "|" + MaxSp
-		+ "|" + getsavepoint(0) + "|" + countitem(602);
+		+ "|" + getsavepoint(0) + "|" + countitem(602) + "|" + .@cards$;
 	end;
 
 OnNPCKillEvent:

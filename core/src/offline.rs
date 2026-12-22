@@ -22,8 +22,9 @@ use crate::{
 pub const ORIGIN: &str = "http://127.0.0.1:13338";
 const PENDING: Duration = Duration::from_secs(180);
 const SESSION: Duration = Duration::from_secs(35);
-const ROUTE_MIN_HP_PERCENT: u64 = 60;
+const ROUTE_MIN_HP_PERCENT: u64 = 40;
 const BUTTERFLY_WING_ID: u64 = 602;
+const MASTELA_ID: u64 = 522;
 const RECONNECT: Duration = Duration::from_secs(12);
 const UNAVAILABLE: ProfileError = ("SESSION_ERROR", "Sessão indisponível.");
 
@@ -86,6 +87,8 @@ struct Launch {
     sale_armed: bool,
     death: DeathRecovery,
     emergency_deadline: Option<Instant>,
+    teleport_origin: Option<(String, [i64; 2])>,
+    teleport_resume: bool,
 }
 
 #[derive(Default)]
@@ -110,6 +113,7 @@ enum SaleTrigger {
     Weight,
     Manual,
     Reconnect,
+    Death,
 }
 
 impl SalePhase {
@@ -444,6 +448,11 @@ impl Offline {
             if explicit { return Err(("INVENTORY_UNAVAILABLE", "O cliente não disponibilizou a lista de itens para venda.")); }
             return Ok(());
         };
+        let cards = character["protectedCards"].as_array()
+            .filter(|cards| cards.iter().all(|card| card.as_u64().is_some_and(|id| id > 0)));
+        if trigger == SaleTrigger::Death && cards.is_none() {
+            return Err(("INVENTORY_UNAVAILABLE", "O servidor ainda não confirmou quais itens são cartas."));
+        }
         let origin = if explicit {
             launch.settings["destino-caca"].as_str().unwrap_or(map)
         } else { map };
@@ -459,7 +468,9 @@ impl Offline {
             for (item, sell) in monster["sell"].as_object().into_iter().flatten() {
                 if sell == true {
                     if let Ok(id) = item.parse::<u64>() {
-                        if id != BUTTERFLY_WING_ID && inventory.contains(&json!(id)) { items.insert(id); }
+                        if !matches!(id, BUTTERFLY_WING_ID | MASTELA_ID) && inventory.contains(&json!(id))
+                            && !cards.is_some_and(|cards| cards.contains(&json!(id)))
+                        { items.insert(id); }
                     }
                 }
             }
@@ -496,6 +507,7 @@ impl Offline {
             SaleTrigger::Manual => format!("Venda manual iniciada. Destino de retorno: {origin}."),
             SaleTrigger::Weight => format!("Limite de peso atingido em {map}. Auto Vendas iniciada."),
             SaleTrigger::Reconnect => format!("Reconexão: limite de peso atingido em {map}. Auto Vendas iniciada; retorno a {origin}."),
+            SaleTrigger::Death => format!("HP recuperado após a morte. Venda de itens autorizados antes do retorno a {origin}."),
         };
         launch.push_event("rotina", &event, "INFO");
         Ok(())
@@ -709,6 +721,8 @@ impl Offline {
             sale_armed: true,
             death: DeathRecovery::default(),
             emergency_deadline: None,
+            teleport_origin: None,
+            teleport_resume: false,
             resume_pending: false,
         });
         let same_client = launch.ticket == connection.ticket && launch.desktop == connection.desktop;
@@ -870,6 +884,8 @@ impl Offline {
             sale_armed: true,
             death: DeathRecovery::default(),
             emergency_deadline: None,
+            teleport_origin: None,
+            teleport_resume: false,
             resume_pending: false,
         });
         Ok(())
@@ -952,9 +968,9 @@ impl Offline {
         if enabled {
             if let Some(launch) = launch.as_deref_mut().filter(|launch| launch.live() && launch.state["state"] == "in_map") {
                 if launch.state["safetyReady"] != true
-                    || matches!(launch.state["emergencyStatus"].as_str(), Some("waiting" | "failed"))
+                    || matches!(launch.state["emergencyStatus"].as_str(), Some("waiting" | "recovering" | "failed"))
                 {
-                    return Err(("EMERGENCY_NOT_READY", "Caça bloqueada: confirme a Asa de Borboleta no atalho configurado e o ponto salvo em Prontera."));
+                    return Err(("EMERGENCY_NOT_READY", "Caça bloqueada: configure uma Asa de Mosca ou a habilidade Teleporte em F2."));
                 }
                 if let Some(trip) = launch.auto_sale_trip.as_mut().filter(|trip| trip.phase == SalePhase::ReturnPaused) {
                     if launch.state["map"] != "prontera.gat" && launch.state["map"] != "prontera" {
@@ -966,7 +982,7 @@ impl Offline {
                             max > 0 && hp.saturating_mul(100) >= max.saturating_mul(ROUTE_MIN_HP_PERCENT)
                         });
                     if !safe {
-                        return Err(("LOW_HP", "Recupere pelo menos 60% de HP antes de retomar o retorno da venda."));
+                        return Err(("LOW_HP", "Recupere pelo menos 40% de HP antes de retomar o retorno da venda."));
                     }
                     let mut resumed = trip.clone();
                     resumed.phase = SalePhase::Return;
@@ -1037,6 +1053,12 @@ impl Offline {
         if let Some(launch) = launch {
             launch.hunting = enabled;
             launch.resume_pending = false;
+            if !enabled {
+                launch.teleport_resume = false;
+                launch.teleport_origin = None;
+                launch.emergency_deadline = None;
+                launch.state["emergencyStatus"] = Value::Null;
+            }
             if enabled {
                 launch.state["routeFailure"] = Value::Null;
                 launch.state["emergencyStatus"] = Value::Null;
@@ -1393,17 +1415,18 @@ fn exchange(offline: &Offline, body: &str, desktop: bool, portals: &crate::maps:
             let character = launch.state.get("character").cloned();
             let was_blocked = launch.state["safetyBlocked"] == true;
             let mut route_failure = launch.state["routeFailure"].clone();
-            let emergency_status = launch.state["emergencyStatus"].clone();
+            let mut emergency_status = launch.state["emergencyStatus"].clone();
             let emergency_slot = launch.settings["auto-sale"]["slot"].as_u64().unwrap_or(2);
             let proof = &message["emergency"];
-            let safety_ready = proof["slot"].as_u64() == Some(emergency_slot)
+            let town_ready = proof["slot"].as_u64() == Some(emergency_slot)
                 && proof["saveMap"] == "prontera" && proof["stock"].as_u64().is_some_and(|stock| stock > 0);
+            let safety_ready = message["localTeleportReady"] == true;
             if was_blocked && safety_ready { route_failure = Value::Null; }
             launch.state = json!({"state": "in_map", "map": message["map"],
                 "position": message["position"], "character": character, "routeFailure": route_failure,
                 "safetyReady": safety_ready, "emergencyStatus": emergency_status,
                 "safetyBlocked": was_blocked && !safety_ready,
-                "emergencyStock": if safety_ready { proof["stock"].as_u64().unwrap_or_default() } else { 0 },
+                "emergencyStock": if town_ready { proof["stock"].as_u64().unwrap_or_default() } else { 0 },
                 "huntStuck": launch.hunting && message["huntStuck"] == true});
             let map = message["map"].as_str().unwrap_or_default().trim_end_matches(".gat");
             let stats = &launch.state["character"];
@@ -1416,7 +1439,8 @@ fn exchange(offline: &Offline, body: &str, desktop: bool, portals: &crate::maps:
                 if hp == 0 {
                     if !launch.death.dead {
                         let recovering = launch.death.trip.take().is_some();
-                        let active = launch.hunting || launch.resume_pending || launch.hunt_route.is_some() || launch.auto_sale_trip.is_some() || recovering;
+                        let active = launch.hunting || launch.resume_pending || launch.hunt_route.is_some() || launch.auto_sale_trip.is_some()
+                            || launch.teleport_resume || recovering;
                         let destination = launch.settings["destino-caca"].as_str()
                             .or_else(|| launch.auto_sale_trip.as_ref().map(|trip| trip.origin.as_str()))
                             .unwrap_or(map).to_owned();
@@ -1424,6 +1448,10 @@ fn exchange(offline: &Offline, body: &str, desktop: bool, portals: &crate::maps:
                             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                         }
                         launch.death.dead = true;
+                        launch.teleport_resume = false;
+                        launch.teleport_origin = None;
+                        launch.emergency_deadline = None;
+                        launch.state["emergencyStatus"] = Value::Null;
                         launch.hunting = false;
                         launch.resume_pending = false;
                         launch.hunt_route = None;
@@ -1470,6 +1498,36 @@ fn exchange(offline: &Offline, body: &str, desktop: bool, portals: &crate::maps:
                     } else {
                         launch.death.trip = None;
                         launch.last_crossing = None;
+                        if let Some(trip) = &mut launch.auto_sale_trip {
+                            if trip.phase != SalePhase::ReturnPaused {
+                                launch.push_event("morte", "Retomada pausada para conferir a venda anterior.", "WARN");
+                                return Json(json!({"hunt": false, "emergencySlot": emergency_slot})).into_response();
+                            }
+                            let mut resumed = trip.clone();
+                            resumed.phase = SalePhase::Return;
+                            resumed.deadline = Instant::now() + Duration::from_secs(600);
+                            if offline.save_sale_checkpoint(id, &launch.ticket, &resumed).is_err() {
+                                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                            }
+                            *trip = resumed;
+                            return Json(json!({"hunt": false, "emergencySlot": emergency_slot})).into_response();
+                        }
+                        if launch.settings["map-rules"][&destination]["rules"].as_object().is_some_and(|rules|
+                            rules.values().any(|rule| rule["sell"].as_object().is_some_and(|items| items.values().any(|sell| sell == true))))
+                        {
+                            match offline.start_auto_sale(id, launch, map, portals, SaleTrigger::Death) {
+                                Ok(()) => return Json(json!({"hunt": false, "emergencySlot": emergency_slot})).into_response(),
+                                Err(("NO_SALE_ITEMS", _)) => {}
+                                Err(("INVENTORY_UNAVAILABLE", _)) if start.elapsed() < Duration::from_secs(30) => {
+                                    launch.death.trip = Some((destination, start));
+                                    return Json(json!({"hunt": false, "emergencySlot": emergency_slot})).into_response();
+                                }
+                                Err((_, reason)) => {
+                                    launch.push_event("morte", &format!("Retomada após morte pausada: {reason}"), "WARN");
+                                    return Json(json!({"hunt": false, "emergencySlot": emergency_slot})).into_response();
+                                }
+                            }
+                        }
                         if destination == map {
                             if offline.set_hunting(id, true).is_err() {
                                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -1494,35 +1552,71 @@ fn exchange(offline: &Offline, body: &str, desktop: bool, portals: &crate::maps:
                 .into_iter().flatten().any(|(hp, max)| {
                     max > 0 && hp > 0 && hp.saturating_mul(100) < max.saturating_mul(ROUTE_MIN_HP_PERCENT)
                 });
-            if matches!(emergency_status.as_str(), Some("waiting" | "failed")) {
-                if map == "prontera" && map_position(&message) {
-                    let confirmed = emergency_status == "waiting";
-                    launch.emergency_deadline = None;
-                    launch.state["emergencyStatus"] = json!("sheltered");
-                    launch.state["routeFailure"] = json!("Em Prontera. Rotina pausada após a emergência.");
-                    launch.push_event("mapa", if confirmed {
-                        "Chegada a Prontera confirmada após solicitar a saída de emergência. Rotina pausada."
-                    } else {
-                        "Chegada a Prontera confirmada após a falha de saída. Rotina pausada."
-                    }, "WARN");
-                } else if emergency_status == "waiting"
-                    && launch.emergency_deadline.is_some_and(|deadline| Instant::now() >= deadline)
-                {
-                    launch.emergency_deadline = None;
-                    launch.state["emergencyStatus"] = json!("failed");
-                    let reason = "Emergência: o jogo não confirmou chegada a Prontera. O personagem pode continuar sob ataque.";
+            if emergency_status == "waiting" {
+                let origin = launch.teleport_origin.as_ref();
+                let arrived = origin.is_some_and(|(from_map, from)| from_map == map && map_position(&message)
+                    && (0..2).any(|axis| message["position"][axis].as_i64().unwrap().abs_diff(from[axis]) > 8));
+                let changed_map = origin.is_some_and(|(from_map, _)| from_map != map);
+                if arrived {
+                    emergency_status = json!("recovering");
+                    launch.emergency_deadline = Some(Instant::now() + Duration::from_secs(30));
+                    launch.state["emergencyStatus"] = emergency_status.clone();
+                    launch.state["routeFailure"] = json!("Teleporte no mesmo mapa confirmado. Recuperando HP.");
+                    launch.push_event("mapa", "Teleporte no mesmo mapa confirmado. Recuperando HP.", "INFO");
+                } else if changed_map || launch.emergency_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    emergency_status = json!("failed");
+                    launch.state["emergencyStatus"] = emergency_status.clone();
+                    let reason = "O jogo não confirmou o teleporte no mesmo mapa. A caça permanece pausada.";
                     launch.state["routeFailure"] = json!(reason);
                     launch.push_event("mapa", reason, "WARN");
+                } else {
+                    return Json(json!({"hunt": false, "emergencySlot": emergency_slot,
+                        "emergencyConfirm": true})).into_response();
                 }
+            }
+            if emergency_status == "recovering" {
+                let healing = &launch.settings["cura"];
+                let threshold = healing["threshold"].as_u64().unwrap_or(80);
+                let recovered = health.is_some_and(|(hp, max)| max > 0 && hp.saturating_mul(100) >= max.saturating_mul(threshold));
+                if recovered && message["underAttack"] != true && safety_ready {
+                    launch.state["emergencyStatus"] = Value::Null;
+                    launch.state["routeFailure"] = Value::Null;
+                    launch.emergency_deadline = None;
+                    launch.teleport_origin = None;
+                    if let Some(trip) = &mut launch.auto_sale_trip {
+                        if trip.phase == SalePhase::ReturnPaused {
+                            let mut resumed = trip.clone();
+                            resumed.phase = SalePhase::Return;
+                            resumed.deadline = Instant::now() + Duration::from_secs(600);
+                            if offline.save_sale_checkpoint(id, &launch.ticket, &resumed).is_err() {
+                                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                            }
+                            *trip = resumed;
+                        }
+                    } else {
+                        launch.resume_pending = launch.teleport_resume;
+                    }
+                    launch.teleport_resume = false;
+                    launch.push_event("mapa", "HP recuperado após o teleporte. Retomando a rotina.", "INFO");
+                    return Json(json!({"hunt": false, "emergencySlot": emergency_slot})).into_response();
+                }
+                if message["healingFailed"] != true && launch.emergency_deadline.is_some_and(|deadline| Instant::now() < deadline) {
+                    return Json(json!({"hunt": false, "emergencySlot": emergency_slot, "healing": healing})).into_response();
+                }
+                emergency_status = json!("failed");
+                launch.state["emergencyStatus"] = emergency_status.clone();
+                let reason = "O HP não foi recuperado ou o personagem continua sob ataque. A caça permanece pausada.";
+                launch.state["routeFailure"] = json!(reason);
+                launch.push_event("mapa", reason, "WARN");
+            }
+            if emergency_status == "failed" {
                 return Json(json!({"hunt": false, "emergencySlot": emergency_slot})).into_response();
             }
-            let failed_healing_under_attack = message["healingFailed"] == true && message["underAttack"] == true;
-            let stalled_under_attack = map != "prontera" && message["underAttack"] == true
-                && launch.state["routeFailure"].as_str().is_some_and(|reason| reason.starts_with("Rota travada"));
-            if ((moving_on_route || launch.hunting || launch.resume_pending) && (low_route_hp || failed_healing_under_attack)) || stalled_under_attack {
+            if (moving_on_route || launch.hunting || launch.resume_pending) && low_route_hp {
                 if offline.set_hunting(id, false).is_err() {
                     return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                 }
+                launch.teleport_resume = launch.hunting || launch.resume_pending || launch.hunt_route.is_some() || traveling_for_sale;
                 launch.hunting = false;
                 launch.resume_pending = false;
                 if let Some(trip) = &mut launch.auto_sale_trip {
@@ -1544,31 +1638,33 @@ fn exchange(offline: &Offline, body: &str, desktop: bool, portals: &crate::maps:
                 launch.route_started = None;
                 launch.combat = None;
                 launch.movement = None;
-                let reason = if stalled_under_attack { "rota travada sob ataque".to_owned() }
-                    else if failed_healing_under_attack { "dano contínuo e cura sem efeito".to_owned() }
-                    else { format!("HP abaixo de {ROUTE_MIN_HP_PERCENT}%") };
-                let use_escape = map != "prontera" && safety_ready;
-                let (status, detail) = if use_escape {
+                let teleport_slot = (map != "prontera" && safety_ready && map_position(&message)).then_some(1);
+                let (status, detail) = if teleport_slot.is_some() {
                     launch.emergency_deadline = Some(Instant::now() + Duration::from_secs(12));
-                    ("waiting", "saída de emergência solicitada. Aguardando chegada a Prontera")
+                    launch.teleport_origin = Some((map.to_owned(), [
+                        message["position"][0].as_i64().unwrap(), message["position"][1].as_i64().unwrap(),
+                    ]));
+                    ("waiting", "aguardando confirmação do teleporte no mesmo mapa")
                 } else if map == "prontera" {
-                    ("sheltered", "personagem já está em Prontera. Rotina pausada")
+                    launch.emergency_deadline = Some(Instant::now() + Duration::from_secs(30));
+                    ("recovering", "recuperando HP na cidade")
                 } else {
-                    ("failed", "saída indisponível. O personagem pode continuar sob ataque")
+                    ("failed", "atalho de teleporte indisponível. A caça permanece pausada")
                 };
-                let failure = format!("Emergência em {map}: {reason}. {detail}.");
+                let failure = format!("HP abaixo de {ROUTE_MIN_HP_PERCENT}% em {map}: {detail}.");
                 launch.state["emergencyStatus"] = json!(status);
                 launch.state["routeFailure"] = json!(failure);
                 launch.push_event("mapa", &failure, "WARN");
                 return Json(json!({"hunt": false, "emergencySlot": emergency_slot,
-                    "emergencyUse": use_escape.then_some(emergency_slot)})).into_response();
+                    "emergencyTeleport": teleport_slot, "emergencyConfirm": true,
+                    "healing": (status == "recovering").then_some(&launch.settings["cura"])})).into_response();
             }
             if !safety_ready && (moving_on_route || launch.hunting) {
                 if launch.state["routeFailure"].is_null() {
                     let message = if map == "prontera" {
-                        "Saída não verificada. Caça e retorno bloqueados em Prontera."
+                        "Teleporte de F2 não verificado. Caça e retorno bloqueados."
                     } else {
-                        "Saída não verificada em campo. Não há confirmação de que o personagem esteja a salvo."
+                        "Teleporte de F2 não verificado em campo. O personagem pode continuar sob ataque."
                     };
                     launch.state["routeFailure"] = json!(message);
                     launch.state["safetyBlocked"] = json!(true);
@@ -2004,6 +2100,7 @@ mod tests {
         let mut message: Value = serde_json::from_str(body).unwrap();
         if message["event"] == "map" {
             message["emergency"] = verified_test_escape();
+            message["localTeleportReady"] = json!(true);
         }
         super::exchange(offline, &message.to_string(), desktop, &crate::maps::Portals::default())
     }
@@ -2040,7 +2137,7 @@ mod tests {
         assert_eq!(exchange(&offline, &json!({"event":"claim","ticket":ticket}).to_string(), false).status(), StatusCode::OK);
         let map = |name: &str, hp: u32| {
             assert_eq!(super::exchange(&offline, &json!({"event":"map","profileId":"1","ticket":ticket,
-                "map":name,"position":[10,10],"hp":hp,"maxHp":100,"emergency":verified_test_escape()}).to_string(), false, &portals).status(), StatusCode::OK);
+                "map":name,"position":[10,10],"hp":hp,"maxHp":100,"emergency":verified_test_escape(),"localTeleportReady":true}).to_string(), false, &portals).status(), StatusCode::OK);
         };
         let report_hp = |hp: u32| {
             assert_eq!(exchange(&offline, &json!({"event":"character","ticket":ticket,
@@ -2065,6 +2162,54 @@ mod tests {
         map("destination.gat", 1);
         assert_eq!(offline.status("1").unwrap()["deathRecovering"], false);
         assert_eq!(offline.status("1").unwrap()["hunting"], false);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recovery_sells_only_marked_unprotected_items_after_healing_below_the_weight_limit() {
+        let root = std::env::temp_dir().join(format!("crowerro-death-sale-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir_all(root.join("npc/re")).unwrap();
+        fs::write(root.join("npc/scripts_warps.conf"), "npc: npc/test.txt").unwrap();
+        fs::write(root.join("npc/re/scripts_warps.conf"), "").unwrap();
+        fs::write(root.join("npc/test.txt"), "prontera,3,4,0\twarp\tfirst\t1,1,field,8,9").unwrap();
+        let portals = crate::maps::Portals::load(&root, &["prontera".into(), "field".into()].into()).unwrap();
+        fs::write(root.join("1.death-recovery.json"), r#"{"automatic":true,"minHp":80}"#).unwrap();
+        fs::write(root.join("1.destino-caca.json"), r#""field""#).unwrap();
+        fs::write(root.join("1.map-rules.json"), json!({"field":{"rules":{
+            "1001":{"sell":{"931":true,"522":true,"4066":true,"602":true,"712":false}}
+        }}}).to_string()).unwrap();
+        let offline = Offline::new(root.clone());
+        let ticket = "a".repeat(64);
+        let profile = serde_json::from_value(json!({"name":"Teste","login":"local","password":"local","mode":"slot","character":1})).unwrap();
+        offline.launch("1", &ticket, profile).unwrap();
+        assert_eq!(exchange(&offline, &json!({"event":"claim","ticket":ticket}).to_string(), false).status(), StatusCode::OK);
+        let map = |name: &str, hp: u64| {
+            assert_eq!(super::exchange(&offline, &json!({"event":"map","profileId":"1","ticket":ticket,
+                "map":name,"position":[57,183],"hp":hp,"maxHp":100,"localTeleportReady":true}).to_string(), false, &portals).status(), StatusCode::OK);
+        };
+        let stats = |hp: u64| {
+            assert_eq!(exchange(&offline, &json!({"event":"character","ticket":ticket,
+                "character":{"name":"Teste","hp":hp,"hpMax":100,"weight":20,"weightMax":100,"zeny":100,
+                    "saleInventory":[931,522,4066,602,712],"protectedCards":[4066]}}).to_string(), false).status(), StatusCode::NO_CONTENT);
+        };
+        map("field.gat", 100);
+        offline.hunt("1", &json!(true), &portals).unwrap();
+        map("field.gat", 0);
+        stats(79);
+        map("prontera.gat", 79);
+        assert!(offline.read_sale_checkpoint("1").unwrap().is_none());
+        stats(80);
+        map("prontera.gat", 80);
+        let sale = offline.read_sale_checkpoint("1").unwrap().unwrap();
+        assert_eq!(sale.trip.origin, "field");
+        assert_eq!(sale.trip.items, [931]);
+        assert_eq!(offline.status("1").unwrap()["hunting"], false);
+        map("prontera.gat", 80);
+        assert_eq!(exchange(&offline, &json!({"event":"autoSaleResult","ticket":ticket,
+            "saleId":sale.trip.id,"count":1}).to_string(), false).status(), StatusCode::NO_CONTENT);
+        map("field.gat", 80);
+        assert_eq!(offline.status("1").unwrap()["hunting"], true);
+        assert!(offline.read_sale_checkpoint("1").unwrap().is_none());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -2188,7 +2333,7 @@ mod tests {
         };
         let map = |offline: &Offline, name: &str, position: [u16; 2]| {
             super::exchange(offline, &json!({"event":"map","profileId":id,"ticket":ticket,
-                "map":name,"position":position,"emergency":verified_test_escape()}).to_string(), false, &portals)
+                "map":name,"position":position,"emergency":verified_test_escape(),"localTeleportReady":true}).to_string(), false, &portals)
         };
         async fn command(response: Response) -> Value {
             assert_eq!(response.status(), StatusCode::OK);
@@ -2228,10 +2373,10 @@ mod tests {
                 offline = Offline::new(root.clone());
                 assert_eq!(command(map(&offline, "prontera.gat", [57,183])).await["routePortal"], json!([3,4]));
                 let danger = super::exchange(&offline, &json!({"event":"map","profileId":id,"ticket":ticket,
-                    "map":"prontera.gat","position":[57,183],"hp":55,"maxHp":100,"emergency":verified_test_escape()}).to_string(), false, &portals);
+                    "map":"prontera.gat","position":[57,183],"hp":35,"maxHp":100,"emergency":verified_test_escape(),"localTeleportReady":true}).to_string(), false, &portals);
                 let paused = command(danger).await;
                 assert!(paused["routePortal"].is_null());
-                assert!(paused["healing"].is_null());
+                assert!(paused["emergencyTeleport"].is_null());
                 assert!(offline.read_sale_checkpoint(id).unwrap().unwrap().trip.phase == SalePhase::ReturnPaused);
                 offline = Offline::new(root.clone());
                 assert!(command(map(&offline, "prontera.gat", [57,183])).await["routePortal"].is_null());
@@ -2258,7 +2403,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn emergency_uses_verified_escape_once_and_waits_for_the_city() {
+    async fn emergency_teleports_below_forty_without_sending_the_character_to_town() {
         let root = std::env::temp_dir().join(format!("crowerro-emergency-{}-{}", std::process::id(), now_ms()));
         let offline = Offline::new(root.clone());
         let portals = crate::maps::Portals::default();
@@ -2268,51 +2413,45 @@ mod tests {
         offline.launch(id, &ticket, profile).unwrap();
         assert_eq!(exchange(&offline, &json!({"event":"claim","ticket":ticket}).to_string(), false).status(), StatusCode::OK);
         let checkpoint = AutoSaleTrip {
-            id: 55, origin: "field".into(), steps: HashMap::new(), items: vec![931],
+            id: 55, origin: "destination".into(), steps: HashMap::from([("field".into(), [8, 9])]), items: vec![931],
             phase: SalePhase::Return, deadline: Instant::now() + Duration::from_secs(60),
             before_sale: Some((0, 100, vec![931])), pending_shortcut: None, reconciles_after_restart: false,
         };
-        let pulse = |map: &str, hp: u64, proof: Value, healing_failed: bool| {
+        let pulse = |map: &str, x: u64, hp: u64, ready: bool, under_attack: bool| {
             super::exchange(&offline, &json!({"event":"map","profileId":id,"ticket":ticket,"map":map,
-                "position":[18,52],"hp":hp,"maxHp":100,"underAttack":true,"healingFailed":healing_failed,
-                "emergency":proof}).to_string(), false, &portals)
+                "position":[x,52],"hp":hp,"maxHp":100,"underAttack":under_attack,
+                "localTeleportReady":ready}).to_string(), false, &portals)
         };
         async fn reply(response: Response) -> Value {
             assert_eq!(response.status(), StatusCode::OK);
             serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 8192).await.unwrap()).unwrap()
         }
-        reply(pulse("prontera.gat", 100, Value::Null, false)).await;
+        reply(pulse("prontera.gat", 18, 100, false, false)).await;
         assert_eq!(offline.hunt(id, &json!(true), &portals).unwrap_err().0, "EMERGENCY_NOT_READY");
-        reply(pulse("field.gat", 72, verified_test_escape(), false)).await;
+        reply(pulse("field.gat", 18, 72, true, false)).await;
         offline.save_sale_checkpoint(id, &ticket, &checkpoint).unwrap();
         offline.0.lock().unwrap().get_mut(id).unwrap().auto_sale_trip = Some(checkpoint);
-        let emergency = reply(pulse("field.gat", 72, verified_test_escape(), true)).await;
-        assert_eq!(emergency["emergencyUse"], 2);
+        let normal = reply(pulse("field.gat", 18, 40, true, true)).await;
+        assert!(normal["emergencyTeleport"].is_null());
+        let emergency = reply(pulse("field.gat", 18, 39, true, true)).await;
+        assert_eq!(emergency["emergencyTeleport"], 1);
+        assert!(emergency["townShortcut"].is_null());
         assert!(emergency["autoSale"].is_null());
         assert_eq!(offline.status(id).unwrap()["emergencyStatus"], "waiting");
         assert_eq!(offline.read_sale_checkpoint(id).unwrap().unwrap().trip.id, 55);
         assert!(offline.read_sale_checkpoint(id).unwrap().unwrap().trip.phase == SalePhase::ReturnPaused);
-        assert!(reply(pulse("field.gat", 64, verified_test_escape(), true)).await["emergencyUse"].is_null());
-        assert_eq!(exchange(&offline, &json!({"event":"emergencyResult","ticket":ticket,
-            "map":"field.gat","dispatched":false}).to_string(), false).status(), StatusCode::NO_CONTENT);
-        assert_eq!(offline.status(id).unwrap()["emergencyStatus"], "failed");
-        assert!(reply(pulse("field.gat", 48, verified_test_escape(), true)).await["emergencyUse"].is_null());
-        assert_eq!(offline.status(id).unwrap()["emergencyStatus"], "failed");
-        reply(pulse("prontera.gat", 48, Value::Null, true)).await;
-        assert_eq!(offline.status(id).unwrap()["emergencyStatus"], "sheltered");
-        assert_eq!(offline.hunt(id, &json!(true), &portals).unwrap_err().0, "EMERGENCY_NOT_READY");
-        assert!(offline.read_sale_checkpoint(id).unwrap().unwrap().trip.phase == SalePhase::ReturnPaused);
-        reply(pulse("prontera.gat", 80, verified_test_escape(), false)).await;
-        assert_eq!(exchange(&offline, &json!({"event":"character","ticket":ticket,
-            "character":{"name":"Teste","hp":80,"hpMax":100,"zeny":188,"saleInventory":[4066]}}
-        ).to_string(), false).status(), StatusCode::NO_CONTENT);
-        offline.hunt(id, &json!(true), &portals).unwrap();
-        assert_eq!(reply(pulse("field.gat", 55, verified_test_escape(), false)).await["emergencyUse"], 2);
+        assert!(reply(pulse("field.gat", 18, 39, true, true)).await["emergencyTeleport"].is_null());
         assert_eq!(exchange(&offline, &json!({"event":"emergencyResult","ticket":ticket,
             "map":"field.gat","dispatched":true}).to_string(), false).status(), StatusCode::NO_CONTENT);
-        assert_eq!(offline.status(id).unwrap()["emergencyStatus"], "waiting");
-        offline.0.lock().unwrap().get_mut(id).unwrap().emergency_deadline = Some(Instant::now());
-        assert!(reply(pulse("field.gat", 40, verified_test_escape(), true)).await["emergencyUse"].is_null());
+        assert!(reply(pulse("field.gat", 40, 39, true, false)).await["routePortal"].is_null());
+        assert_eq!(offline.status(id).unwrap()["emergencyStatus"], "recovering");
+        reply(pulse("field.gat", 40, 80, true, false)).await;
+        assert_eq!(reply(pulse("field.gat", 40, 81, true, false)).await["routePortal"], json!([8,9]));
+        assert!(offline.read_sale_checkpoint(id).unwrap().unwrap().trip.phase == SalePhase::Return);
+        assert_eq!(reply(pulse("field.gat", 40, 39, true, false)).await["emergencyTeleport"], 1);
+        assert_eq!(exchange(&offline, &json!({"event":"emergencyResult","ticket":ticket,
+            "map":"field.gat","dispatched":false}).to_string(), false).status(), StatusCode::NO_CONTENT);
+        assert!(reply(pulse("field.gat", 40, 38, true, true)).await["emergencyTeleport"].is_null());
         assert_eq!(offline.status(id).unwrap()["emergencyStatus"], "failed");
         assert!(!offline.status(id).unwrap()["hunting"].as_bool().unwrap());
         assert!(offline.read_sale_checkpoint(id).unwrap().unwrap().trip.phase == SalePhase::ReturnPaused);
@@ -2498,7 +2637,7 @@ mod tests {
         let profile = serde_json::from_value(json!({"name":"Teste","login":"local","password":"local","mode":"slot","character":1})).unwrap();
         let map = |offline: &Offline, name: &str| {
             super::exchange(offline, &json!({"event":"map","profileId":id,"ticket":ticket,
-                "map":name,"position":[57,183],"hp":90,"maxHp":100,"emergency":verified_test_escape()}).to_string(), false, &portals).status()
+                "map":name,"position":[57,183],"hp":90,"maxHp":100,"emergency":verified_test_escape(),"localTeleportReady":true}).to_string(), false, &portals).status()
         };
         let stats = |offline: &Offline, weight: u64| {
             assert_eq!(exchange(offline, &json!({"event":"character","ticket":ticket,

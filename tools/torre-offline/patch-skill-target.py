@@ -18,6 +18,23 @@ BRIDGE_ACTION = """    if (name === 'shortcut:verify-emergency' || name === 'sho
         shortcuts.onShortCut({ cmd: `EXECUTE${index}` });
         return true;
     }
+    if (name === 'shortcut:local-teleport' || name === 'shortcut:verify-local-teleport') {
+        const index = value?.index;
+        if (!Number.isInteger(index) || index < 0 || index > 8) return false;
+        const shortcuts = component('ShortCut');
+        const slot = shortcuts?.getList()?.[index];
+        if (!slot || !shortcuts.onShortCut) return false;
+        // The Teleport skill opens a destination menu. Only open it when the
+        // Tower is configured to confirm its random destination.
+        if (slot.isSkill) {
+            if (slot.ID !== 26 || value.confirm !== true) return false;
+        } else if (![601, 12887].includes(slot.ID) || !component('Inventory')?.list?.some(item =>
+            item?.ITID === slot.ID && (item.count ?? 1) > 0)) return false;
+        if (name === 'shortcut:verify-local-teleport') return true;
+        if (!inputState().canMove) return false;
+        shortcuts.onShortCut({ cmd: `EXECUTE${index}` });
+        return true;
+    }
     if (name === 'shortcut:target') {
         const { index, target, gid } = value ?? {};
         if (!Number.isInteger(index) || index < 0 || index > 8) return false;
@@ -53,9 +70,11 @@ def main():
     parser.add_argument("source", type=Path)
     root = parser.parse_args().source / "src"
     bridge = root / "Plugins/Ragnarok/ExtensionBridge.mjs"
+    runtime = root / "Plugins/Ragnarok/ExtensionRuntime.mjs"
     engine = root / "Engine/MapEngine/Skill.js"
     bridge_text = bridge.read_text(encoding="utf-8")
     engine_text = engine.read_text(encoding="utf-8")
+    runtime_text = runtime.read_text(encoding="utf-8")
     anchor = "    if (name === 'shortcut:assign'"
     action_start = bridge_text.find("    if (name === 'shortcut:verify-emergency'")
     if action_start < 0:
@@ -67,6 +86,24 @@ def main():
         if bridge_text.count(anchor) != 1:
             parser.error("Bridge sem o ponto de extensão esperado.")
         bridge_text = bridge_text.replace(anchor, BRIDGE_ACTION + anchor)
+    for before, after in [
+        ("navigateTo(x, y, range) {", "navigateTo(x, y, range, avoid = []) {"),
+        ("const next = nx + ny * width;\n                    if (parents[next]",
+         "if (avoid.some(([ax, ay, rx, ry]) => {\n                        const from = Math.max(Math.abs(cx - ax) - rx, Math.abs(cy - ay) - ry);\n                        const to = Math.max(Math.abs(nx - ax) - rx, Math.abs(ny - ay) - ry);\n                        return to <= 0 && to <= from;\n                    })) continue;\n                    const next = nx + ny * width;\n                    if (parents[next]"),
+    ]:
+        if after not in bridge_text:
+            if bridge_text.count(before) != 1:
+                parser.error("Navegação do bridge incompatível.")
+            bridge_text = bridge_text.replace(before, after)
+    for before, after in [
+        ("walkTo(x, y, range = 0) {", "walkTo(x, y, range = 0, avoid = []) {"),
+        ("return bridge.navigateTo?.(x, y, range) === true;",
+         "if (!Array.isArray(avoid) || !avoid.every(area => Array.isArray(area) && area.length === 4 && area.every(Number.isSafeInteger))) return false;\n                    return bridge.navigateTo?.(x, y, range, avoid) === true;"),
+    ]:
+        if after not in runtime_text:
+            if runtime_text.count(before) != 1:
+                parser.error("Navegação do runtime incompatível.")
+            runtime_text = runtime_text.replace(before, after)
     start = engine_text.index("function onUseSkill(id, level, targetID)")
     end = engine_text.index("Guild.onUseSkill =", start)
     skill = engine_text[start:end]
@@ -80,6 +117,7 @@ def main():
             parser.error("Fluxo de execução de habilidade incompatível.")
         skill = skill.replace(before, after)
     bridge.write_bytes(bridge_text.replace("\n", "\r\n").encode("utf-8"))
+    runtime.write_bytes(runtime_text.replace("\n", "\r\n").encode("utf-8"))
     engine.write_bytes((engine_text[:start] + skill + engine_text[end:]).replace("\n", "\r\n").encode("utf-8"))
 
 

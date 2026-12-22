@@ -585,12 +585,12 @@
       <label>Ação
         <select name="mode">
           <option value="stop">Parar a caça</option>
-          <option value="resume">Voltar ao ponto salvo e retomar</option>
+          <option value="resume">Voltar ao ponto salvo, vender e retomar</option>
         </select>
       </label>
       <label>HP mínimo para voltar à caça (%)
         <input name="minHp" type="number" min="1" max="100" value="80" required />
-        <small class="dialog-help">A Torre usa a configuração de Cura por atalho e depois segue para o destino configurado em Destino da caça.</small>
+        <small class="dialog-help">Após recuperar o HP, a Torre vende os itens marcados mesmo com pouca carga. Cartas e Mastela são preservadas. Depois ela segue para o destino da caça.</small>
       </label>
       <p class="modal-note">Duas mortes em cinco minutos interrompem a retomada. Reinicie a Torre e o jogo para aplicar mudanças.</p>
       <p class="muted" role="status"></p>

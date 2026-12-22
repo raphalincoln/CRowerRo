@@ -66,10 +66,8 @@ function connect(ticket, api) {
   const position = () => api.snapshot().player?.position?.map(Math.floor);
   const route = [[1, 0], [0, 1], [-1, 0], [0, 1], [1, 0], [0, -1], [-1, 0], [0, -1]];
   let leg = 0;
-  let stepsOnLeg = 0;
   let patrolOrigin = null;
   let patrolWalk = null;
-  const blockedPatrolCells = new Set();
   let fighting = null;
   let strategyRun = null;
   const pickupSupported = api.groundItems?.supported() === true;
@@ -77,11 +75,11 @@ function connect(ticket, api) {
   let withoutMonsterSince = null;
   let nextEmptyShortcut = 0;
   let teleportUntil = 0;
+  let routeTeleportUntil = 0;
   let emptyCheckRunning = false;
   let huntActive = false;
   let huntProgress;
   const huntIdleMs = 15000;
-  const recoveryWalkMs = 4000;
   const stalledRetryMs = 30000;
   let lastHuntWarning = '';
   let portalEscape = null;
@@ -118,7 +116,7 @@ function connect(ticket, api) {
       const reply = await api.server.request('torrechar', 'stats');
       const [name, className, ...fields] = reply.split('|');
       const values = fields.slice(0, 15);
-      const [saveMap, wingStock] = fields.slice(15);
+      const [saveMap, wingStock, cards] = fields.slice(15);
       const numbers = values.map(Number);
       if (!name || !className || values.length !== 15 ||
           values.some((value, index) => value === '' || !Number.isFinite(numbers[index]) || numbers[index] < 0)) return;
@@ -134,6 +132,7 @@ function connect(ticket, api) {
         jobExp: nextJobExp ? jobExp / nextJobExp : null, weight: weight / 10,
         weightMax: weightMax / 10, items, itemUnits, zeny, hp, hpMax, sp, spMax,
         saleInventory: api.navigation?.eligibleSaleItems?.() ?? [],
+        protectedCards: cards?.split(',').filter(Boolean).map(Number),
       } });
     } catch {
       // Keep the last confirmed values and retry on a later heartbeat.
@@ -186,7 +185,6 @@ function connect(ticket, api) {
     portalEscape = null;
     patrolWalk = null;
     patrolOrigin = null;
-    blockedPatrolCells.clear();
     clearTimeout(periodicTimer);
     periodicShortcuts.clear();
     pendingDrops.length = 0;
@@ -317,8 +315,8 @@ function connect(ticket, api) {
     }
   }
 
-  function confirmTeleport() {
-    if (!teleportUntil || performance.now() > teleportUntil || !huntActive) return;
+  function confirmTeleport(duringEmergency = false) {
+    if (!teleportUntil || performance.now() > teleportUntil || (!huntActive && !duringEmergency)) return;
     const menu = api.components.current().find(({ name }) => name === 'NpcMenu')?.root;
     const rows = [...(menu?.querySelectorAll('.content [data-index]') ?? [])];
     const first = rows[0];
@@ -334,6 +332,19 @@ function connect(ticket, api) {
     log('caça', 'Confirmou o destino aleatório do Teleporte.');
   }
 
+  function localTeleport(slot, confirm, reason) {
+    const now = performance.now();
+    if (now < nextEmptyShortcut || !api.input.state().canMove) return false;
+    nextEmptyShortcut = now + 5000;
+    if (!api.actions.perform('shortcut:local-teleport', { index: slot, confirm })) {
+      log('caça', `F${slot + 1} não acionou um teleporte no mesmo mapa.`, 'WARN');
+      return false;
+    }
+    if (confirm) teleportUntil = now + 4000;
+    log('caça', `Acionou F${slot + 1}: ${reason}.`);
+    return true;
+  }
+
   async function tryEmptyShortcut(rule) {
     if (!rule?.enabled || emptyCheckRunning) return false;
     emptyCheckRunning = true;
@@ -345,16 +356,8 @@ function connect(ticket, api) {
       const now = performance.now();
       withoutMonsterSince ??= now;
       if (now < nextEmptyShortcut || now - withoutMonsterSince < (rule.delaySeconds ?? 3) * 1000) return false;
-      nextEmptyShortcut = now + 5000;
-      const key = `F${rule.slot + 1}`;
-      if (rule.confirm) teleportUntil = performance.now() + 4000;
-      if (!api.actions.perform('shortcut', { index: rule.slot })) {
-        teleportUntil = 0;
-        log('caça', `O cliente não conseguiu acionar ${key}.`, 'WARN');
-        return false;
-      }
+      if (!localTeleport(rule.slot, rule.confirm === true, 'sem conseguir atacar um alvo')) return false;
       withoutMonsterSince = null;
-      log('caça', `Acionou ${key} sem conseguir atacar um alvo.`);
       return true;
     } catch {
       withoutMonsterSince = null;
@@ -479,7 +482,7 @@ function connect(ticket, api) {
     return { handled: accepted.trim() === '1' };
   }
 
-  function avoidPortals(areas, canMove) {
+  function avoidPortals(areas) {
     const player = position();
     if (!player || !areas.length) return false;
     const clearance = ([x, y]) => Math.min(...areas.map(([px, py, rx, ry]) =>
@@ -493,30 +496,36 @@ function connect(ticket, api) {
       api.server.command('@torrestop');
       fighting = null;
       withoutMonsterSince = null;
-      portalEscape = { cell: '', visited: new Set(), tried: new Set(), warned: false };
+      portalEscape = { cell: '', at: performance.now() };
     }
-    if (!canMove) return true;
     const cell = player.join(',');
-    if (portalEscape.cell !== cell) {
+    const now = performance.now();
+    if (portalEscape.destination && portalEscape.cell !== cell) {
       portalEscape.cell = cell;
-      portalEscape.visited.add(cell);
-      portalEscape.tried.clear();
+      portalEscape.at = now;
     }
-    const exits = portalDirections
-      .map(([dx, dy]) => [player[0] + dx, player[1] + dy])
+    if (portalEscape.destination && now - portalEscape.at < 1500) return true;
+    if (portalEscape.destination) {
+      localTeleport(1, true, 'sem avanço ao se afastar do portal');
+      return true;
+    }
+    const exits = [16, 12, 8].flatMap(distance => portalDirections
+      .map(([dx, dy]) => [player[0] + dx * distance, player[1] + dy * distance]))
       .map(next => ({ next, distance: clearance(next) }))
-      .filter(({ next, distance }) => distance >= current && (distance > current || current > 0)
-        && !portalEscape.tried.has(next.join(',')) && !portalEscape.visited.has(next.join(',')))
+      .filter(({ distance }) => distance > current + 3)
       .sort((a, b) => b.distance - a.distance);
     for (const { next } of exits) {
-      portalEscape.tried.add(next.join(','));
-      if (api.navigation?.walkTo(...next)) return true;
+      if (api.navigation?.walkTo(...next, 0, paddedPortals(areas))) {
+        portalEscape = { cell, at: now, destination: next };
+        return true;
+      }
     }
-    if (!portalEscape.warned) {
-      portalEscape.warned = true;
-      log('caça', 'Desloque o personagem para longe do portal para retomar a caça.', 'WARN');
-    }
+    localTeleport(1, true, 'sem trajeto para se afastar do portal');
     return true;
+  }
+
+  function paddedPortals(areas) {
+    return areas.map(([x, y, rx, ry]) => [x, y, rx + 2, ry + 2]);
   }
 
   async function hunt(rule, map, portalAreas) {
@@ -525,9 +534,9 @@ function connect(ticket, api) {
       warnHunt('Caça aguardando o cliente liberar o movimento do personagem.');
       return;
     }
-    if (avoidPortals(portalAreas, input.canMove)) return;
     const now = performance.now();
     if (teleportUntil > now) return;
+    if (avoidPortals(portalAreas)) return;
     if (pickupSupported && pickPendingDrop()) return;
     let decision;
     try {
@@ -550,35 +559,27 @@ function connect(ticket, api) {
         && cell.some((value, index) => value !== patrolOrigin[index]) ? patrolOrigin : null;
       if (previousCell) {
         log('mapa', `Andou para (${cell.join(', ')}) procurando monstros.`);
-        blockedPatrolCells.clear();
-        patrolWalk = null;
+        if (patrolWalk) patrolWalk.deadline = now + 1500;
       } else if (patrolWalk) {
         if (performance.now() < patrolWalk.deadline) return;
-        blockedPatrolCells.add(patrolWalk.destination.join(','));
+        localTeleport(1, true, 'patrulha sem avançar');
         patrolWalk = null;
+        return;
       }
       patrolOrigin = cell;
+      if (patrolWalk && cell && patrolWalk.destination.some((value, index) => value !== cell[index])) return;
       // Ask the client for a reachable destination before trying to walk into a wall.
       const direction = portalDirections.findIndex(([dx, dy]) => dx === route[leg][0] && dy === route[leg][1]);
-      const destination = findHuntWalk(cell, portalAreas, [8, 4, 2], direction, previousCell, blockedPatrolCells);
-      if (destination) patrolWalk = { destination, deadline: performance.now() + 300 };
+      const destination = findHuntWalk(cell, portalAreas, [12, 8, 6], direction, previousCell, null, paddedPortals(portalAreas));
+      if (destination) patrolWalk = { destination, deadline: now + 1500 };
+      else localTeleport(1, true, 'nenhum destino transitável para a patrulha');
       leg = (leg + 1) % route.length;
       return;
     }
-    const moved = await walk(route[leg], false);
-    if (moved) {
-      const [x, y] = position();
-      log('mapa', `Andou para (${x}, ${y}) procurando monstros.`);
-      lastHuntWarning = '';
-    }
-    stepsOnLeg += 1;
-    if (!moved || stepsOnLeg >= 3) {
-      leg = (leg + 1) % route.length;
-      stepsOnLeg = 0;
-    }
+    localTeleport(1, true, 'caminhada de patrulha indisponível');
   }
 
-  function findHuntWalk(cell, portalAreas, distances, directionOffset, previousCell, blocked) {
+  function findHuntWalk(cell, portalAreas, distances, directionOffset, previousCell, blocked, avoid = []) {
     if (!cell) return null;
     const [x, y] = cell;
     for (const distance of distances) {
@@ -594,7 +595,7 @@ function connect(ticket, api) {
           return px >= Math.min(x, next[0]) - rx - 4 && px <= Math.max(x, next[0]) + rx + 4
             && py >= Math.min(y, next[1]) - ry - 4 && py <= Math.max(y, next[1]) + ry + 4;
         });
-        if (!nearPortal && api.navigation?.walkTo(...next)) return next;
+        if (!nearPortal && api.navigation?.walkTo(...next, 0, avoid)) return next;
       }
     }
     return null;
@@ -623,6 +624,7 @@ function connect(ticket, api) {
       const range = command.routeRange ?? 0;
       const key = [...target, range].join(',');
       const now = performance.now();
+      if (now < routeTeleportUntil) return;
       const distance = Math.max(Math.abs(cell[0] - target[0]), Math.abs(cell[1] - target[1]));
       if (progress?.key !== key) {
         progress = { key, distance, at: now, attempts: 0, visited: new Set(), waypoints: new Set() };
@@ -650,6 +652,13 @@ function connect(ticket, api) {
         }
         state.attempts++;
         state.at = now;
+        if (!/^prontera(?:\.gat)?$/.test(map)) {
+          if (canMove && localTeleport(1, true, 'sem avanço na rota')) {
+            routeTeleportUntil = now + 4500;
+          }
+          await report('routeRetry', { map, position: cell, attempt: state.attempts });
+          return;
+        }
         const areas = command.portalAreas ?? [];
         const portal = range === 0 && areas.find(([x, y, rx, ry]) =>
           x === target[0] && y === target[1] && Math.abs(cell[0] - x) <= rx && Math.abs(cell[1] - y) <= ry);
@@ -670,20 +679,18 @@ function connect(ticket, api) {
     };
   }
 
-  function recoverStalledHunt(portalAreas) {
+  function recoverStalledHunt() {
     const cell = position();
     if (!cell) return false;
     const now = performance.now();
-    const current = cell.join(',');
-    huntProgress ??= { cell: current, at: now, attempts: 0, walkingUntil: 0, stuck: false };
+    huntProgress ??= { origin: cell, at: now, attempts: 0, waitingUntil: 0, stuck: false };
     const progress = huntProgress;
-    if (current !== progress.cell) {
-      progress.cell = current;
-      if (!progress.walkingUntil) {
-        progress.at = now;
-        progress.attempts = 0;
-        progress.stuck = false;
-      }
+    if (cell.some((value, index) => Math.abs(value - progress.origin[index]) >= 8)) {
+      progress.origin = cell;
+      progress.at = now;
+      progress.attempts = 0;
+      progress.waitingUntil = 0;
+      progress.stuck = false;
     }
     if (progress.stuck) {
       if (now < progress.retryAt) return true;
@@ -691,34 +698,22 @@ function connect(ticket, api) {
       progress.stuck = false;
       log('caça', 'Tentando retomar a caça após a pausa de recuperação.');
     }
-    if (now < progress.walkingUntil) return true;
-    if (progress.walkingUntil) {
-      progress.walkingUntil = 0;
-      progress.at = now;
-    }
+    if (now < progress.waitingUntil) return true;
     if (now - progress.at < huntIdleMs) return false;
     if (progress.attempts >= 2) {
       progress.stuck = true;
       progress.retryAt = now + stalledRetryMs;
       clearTimeout(periodicTimer);
-      log('caça', 'Caça travada: sem movimento ou ataques após duas tentativas de recuperação.', 'WARN');
+      log('caça', 'Caça travada: sem avanço após duas tentativas de teleporte.', 'WARN');
       return true;
     }
     progress.attempts++;
-    progress.walkingUntil = now + recoveryWalkMs;
+    progress.waitingUntil = now + 5000;
     fighting = null;
     pendingDrops.length = 0;
     withoutMonsterSince = null;
     api.server.command('@torrestop');
-    const distances = progress.attempts === 1 ? [8, 4] : [18, 12, 8];
-    const previousCell = progress.recoveryOrigin;
-    progress.recoveryOrigin = cell;
-    const next = findHuntWalk(cell, portalAreas, distances, leg + progress.attempts - 1, previousCell);
-    if (next) {
-      log('caça', `Sem progresso. Tentativa ${progress.attempts}/2: movendo para (${next.join(', ')}).`, 'WARN');
-      return true;
-    }
-    log('caça', `Sem progresso. Tentativa ${progress.attempts}/2: o cliente não aceitou uma célula próxima.`, 'WARN');
+    localTeleport(1, true, `caça sem progresso, tentativa ${progress.attempts}/2`);
     return true;
   }
   const fail = () => {
@@ -787,11 +782,10 @@ function connect(ticket, api) {
     pendingDrops.length = 0;
     withoutMonsterSince = null;
     teleportUntil = 0;
+    routeTeleportUntil = 0;
     leg = 0;
-    stepsOnLeg = 0;
     patrolOrigin = null;
     patrolWalk = null;
-    blockedPatrolCells.clear();
     portalEscape = null;
     huntProgress = null;
     let wakeTimer;
@@ -820,10 +814,11 @@ function connect(ticket, api) {
           && api.actions.perform('shortcut:verify-emergency', { index: emergencySlot })
           ? { slot: emergencySlot, saveMap: emergencyEvidence.saveMap, stock: emergencyEvidence.stock }
           : undefined;
+        const localTeleportReady = api.actions.perform('shortcut:verify-local-teleport', { index: 1, confirm: true }) === true;
         const response = await exchange('map', {
           profileId, map: name, position: position(), huntStuck: huntProgress?.stuck === true,
           hp: player?.maxHp > 0 ? player.hp : undefined, maxHp: player?.maxHp,
-          emergency, underAttack: performance.now() - lastIncomingDamage < 3000, healingFailed: healFailures >= 3,
+          emergency, localTeleportReady, underAttack: performance.now() - lastIncomingDamage < 3000, healingFailed: healFailures >= 3,
         });
         if (requestHuntPoll !== queueHuntPoll) return;
         if (!response.ok || stopped) {
@@ -845,8 +840,11 @@ function connect(ticket, api) {
           huntActive = true;
           if (!huntProgress?.stuck) updatePeriodic(command.periodicShortcuts ?? []);
         } else stopHunt();
-        if (Number.isInteger(command.emergencyUse)) {
-          const dispatched = api.actions.perform('shortcut:emergency', { index: command.emergencyUse }) === true;
+        if (Number.isInteger(command.emergencyTeleport)) {
+          const dispatched = api.actions.perform('shortcut:local-teleport', {
+            index: command.emergencyTeleport, confirm: command.emergencyConfirm === true,
+          }) === true;
+          if (dispatched && command.emergencyConfirm) teleportUntil = performance.now() + 4000;
           await report('emergencyResult', { map: name, dispatched });
         }
         if (!command.returnToSavePoint) savePointRequested = false;
@@ -880,8 +878,9 @@ function connect(ticket, api) {
         if (command.talkToFlorist && !api.navigation?.talkAt(58, 182)) {
           log('rotina', 'O cliente não conseguiu abrir a loja da Florista Mel.', 'WARN');
         }
-        if (!huntActive || !command.emptyShortcut?.confirm) teleportUntil = 0;
-        confirmTeleport();
+        const routeTeleport = performance.now() < routeTeleportUntil && Array.isArray(command.routePortal);
+        if (!command.emergencyConfirm && !routeTeleport && (!huntActive || !command.emptyShortcut?.confirm)) teleportUntil = 0;
+        confirmTeleport(command.emergencyConfirm === true || routeTeleport);
         void readCharacter();
         healingRule = command.healing;
         heal(healingRule);
@@ -898,7 +897,7 @@ function connect(ticket, api) {
           withoutMonsterSince = null;
         }
         if (huntActive && !command.walk && !command.attack && !stopped
-            && !recoverStalledHunt(command.portalAreas ?? [])) {
+            && !recoverStalledHunt()) {
           await hunt(command.emptyShortcut, name, command.portalAreas ?? []);
         }
       } catch {

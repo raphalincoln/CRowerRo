@@ -353,10 +353,11 @@ export async function mountOfflineActions(profileId) {
     const huntStuck = hunting && session.huntStuck;
     const traveling = online && session.huntDestination;
     const selling = online && session.autoSelling;
-    const pendingHunt = Boolean(session.resumePending || (!online && session.hunting));
+    const teleportRecovery = ['waiting', 'recovering'].includes(session.emergencyStatus);
+    const pendingHunt = Boolean(session.resumePending || (!online && session.hunting) || teleportRecovery);
     sellNowSubmit.disabled = !online || busy || selling || Boolean(traveling) || session.saleUncertain
       || session.characterDead || session.deathRecovering;
-    status.textContent = online ? (session.deathRecovering ? 'RECUPERANDO APÓS MORTE' : session.characterDead ? 'PERSONAGEM MORTO' : session.emergencyStatus === 'failed' ? 'FUGA NÃO CONFIRMADA' : session.emergencyStatus === 'waiting' ? 'SAÍDA DE EMERGÊNCIA' : session.saleUncertain ? 'VENDA INCERTA' : session.safetyReady === false ? 'SAÍDA NÃO VERIFICADA' : selling ? 'AUTO VENDAS' : traveling ? 'EM DESLOCAMENTO' : pendingHunt ? 'CONFERINDO RETOMADA' : session.routeFailure ? 'ROTA PAUSADA' : huntStuck ? 'CAÇA TRAVADA' : hunting ? 'CAÇA ATIVA' : 'NO MAPA')
+    status.textContent = online ? (session.deathRecovering ? 'RECUPERANDO APÓS MORTE' : session.characterDead ? 'PERSONAGEM MORTO' : session.emergencyStatus === 'failed' ? 'RECUPERAÇÃO INTERROMPIDA' : session.emergencyStatus === 'waiting' ? 'AGUARDANDO TELEPORTE' : session.emergencyStatus === 'recovering' ? 'RECUPERANDO HP' : session.saleUncertain ? 'VENDA INCERTA' : session.safetyReady === false ? 'F2 NÃO VERIFICADO' : selling ? 'AUTO VENDAS' : traveling ? 'EM DESLOCAMENTO' : pendingHunt ? 'CONFERINDO RETOMADA' : session.routeFailure ? 'ROTA PAUSADA' : huntStuck ? 'CAÇA TRAVADA' : hunting ? 'CAÇA ATIVA' : 'NO MAPA')
       : session?.state === 'closed' ? (session.recoverable && session.automaticRecovery
         ? 'AGUARDANDO CLIENTE' : 'SESSÃO ENCERRADA')
         : session?.state === 'reconnecting' ? 'RECONECTANDO'
@@ -366,7 +367,7 @@ export async function mountOfflineActions(profileId) {
     $('#t-link').dataset.link = online ? 'connected' : 'down';
     $('#t-link').textContent = online ? 'OK' : 'INATIVA';
     $('#meta-state').textContent = status.textContent;
-    $('#meta-reason').textContent = online ? (session.saleUncertain ? 'Confira o inventário e os zenys. Nenhuma nova venda será enviada.' : session.routeFailure ?? (session.safetyReady === false ? 'Confirme uma Asa de Borboleta no atalho configurado e o ponto salvo em Prontera.' : selling ? 'Venda e retorno em andamento' : traveling ? 'Destino: ' + traveling : huntStuck ? 'Sem progresso após duas tentativas de deslocamento' : hunting ? 'Caça em execução' : 'Aguardando comando'))
+    $('#meta-reason').textContent = online ? (session.saleUncertain ? 'Confira o inventário e os zenys. Nenhuma nova venda será enviada.' : session.routeFailure ?? (session.safetyReady === false ? 'Configure a Asa de Mosca ou a habilidade Teleporte em F2.' : selling ? 'Venda e retorno em andamento' : traveling ? 'Destino: ' + traveling : huntStuck ? 'Sem progresso após duas tentativas de teleporte' : hunting ? 'Caça em execução' : 'Aguardando comando'))
       : session.message ?? 'Aguardando o cliente';
     $('#map-stats').textContent = online ? session.map : '—';
     terrain.update(online ? session.map : null, canWalk ? session.position : null, canWalk && !hunting && !traveling && !selling && !busy);
@@ -384,9 +385,9 @@ export async function mountOfflineActions(profileId) {
       source: 'offline',
     } });
     const blockedStart = !hunting && !traveling && !selling && !pendingHunt && !session.deathRecovering
-      && (session.safetyReady === false || ['waiting', 'failed'].includes(session.emergencyStatus));
+      && session.safetyReady === false && session.emergencyStatus !== 'failed';
     hunt.disabled = busy || blockedStart || session.saleUncertain || (!canWalk && !pendingHunt) || (session.characterDead && !session.deathRecovering);
-    hunt.textContent = session.deathRecovering ? 'Cancelar recuperação' : selling ? 'Cancelar Auto Vendas' : traveling ? 'Cancelar deslocamento' : pendingHunt ? 'Cancelar retomada da caça' : hunting ? 'Parar caça' : 'Iniciar caça';
+    hunt.textContent = session.deathRecovering || teleportRecovery || session.emergencyStatus === 'failed' ? 'Encerrar recuperação' : selling ? 'Cancelar Auto Vendas' : traveling ? 'Cancelar deslocamento' : pendingHunt ? 'Cancelar retomada da caça' : hunting ? 'Parar caça' : 'Iniciar caça';
     const combat = online && combatStatus[session.combat?.state];
     feedback.textContent = actionError || (online ? [
       combat && (session.combat.damage ? `${combat} (${session.combat.damage})` : combat),
@@ -438,7 +439,7 @@ export async function mountOfflineActions(profileId) {
     }
   }
 
-  hunt.addEventListener('click', () => send('offline.hunt', { enabled: !session.hunting && !session.huntDestination && !session.autoSelling && !session.deathRecovering && !session.resumePending }));
+  hunt.addEventListener('click', () => send('offline.hunt', { enabled: !session.hunting && !session.huntDestination && !session.autoSelling && !session.deathRecovering && !session.resumePending && !['waiting', 'recovering', 'failed'].includes(session.emergencyStatus) }));
   reconnect.addEventListener('click', () => send('offline.reconnect'));
   function addPeriodicRule({ id = crypto.randomUUID(), slot = 0, intervalMs = 1500, enabled = true, target = 'none' } = {}) {
     const row = document.createElement('fieldset');
